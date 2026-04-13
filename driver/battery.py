@@ -4,7 +4,7 @@ import utime
 import osTimer
 import _thread
 from pm import WakeUp
-from misc import Power , USB
+from misc import Power, USB
 from usr.utils.logger import log_debug, log_info, log_warn, log_error
 
 
@@ -26,6 +26,7 @@ class _LogShim:
     def error(self, *args):
         log_error("{}:".format(self._name), *args)
 
+
 class BatteryManager:
     """
     电池驱动层
@@ -36,7 +37,7 @@ class BatteryManager:
     _log = _LogShim("BatteryManager")
 
     def __init__(self):
-        # 初始化 USB 插入检测
+        
         if USB:
             try:
                 self.usb = USB()
@@ -48,56 +49,63 @@ class BatteryManager:
             self._log.warn("USB module not supported")
             self.usb = None
 
-        # 初始化充电状态检测引脚
+        
         try:
-            # 针对日志报错 `charging_io invalid type`
-            # 某些固件版本 WakeUp 可能返回 tuple (None, ...)
             
-            # 默认状态
+            
+
+            
             self.charging_io = None
             self.charging = False
-            
+
             try:
                 from pm import WakeUp
-                # 尝试初始化
-                obj = WakeUp(WakeUp.WAKEUP0, WakeUp.PULL_PU)
+
                 
-                # 检查返回对象是否有效
-                if hasattr(obj, 'read') and hasattr(obj, 'enable'):
+                obj = WakeUp(WakeUp.WAKEUP0, WakeUp.PULL_PU)
+
+                
+                if hasattr(obj, "read") and hasattr(obj, "enable"):
                     self.charging_io = obj
                     self.charging_io.enable()
                     self.charging = not bool(self.charging_io.read())
                     self._log.info("WakeUp init success")
                 else:
-                    self._log.warn("WakeUp init returned invalid object: {}, type: {}".format(obj, type(obj)))
+                    self._log.warn(
+                        "WakeUp init returned invalid object: {}, type: {}".format(
+                            obj, type(obj)
+                        )
+                    )
                     self.charging_io = None
-                    
+
             except ImportError:
-                 self._log.warn("pm.WakeUp not found")
+                self._log.warn("pm.WakeUp not found")
             except Exception as e:
                 self._log.error("WakeUp init failed: {}".format(e))
                 self.charging_io = None
                 self.charging = False
-                
+
         except Exception as e:
             self._log.error("Charging IO init failed: {}".format(e))
             self.charging = False
 
-        # [电压(V), 百分比(%), 电量等级(1-4)]
+        
         self.bat_value = [0.0, 0, 1]
+        
+        self._display_pct = None
         self.lock = _thread.allocate_lock()
 
-        # 启动定时器定期更新电量信息（每 30 秒）
+        
         self.timer = osTimer()
         self.timer.start(30000, 1, self._timer_cb)
 
-        # 立即执行一次更新
+        
         try:
             self.update()
         except Exception as e:
             self._log.error("Initial battery update failed: {}".format(e))
 
-    # ------------------- 基础能力 -------------------
+    
 
     def get_voltage(self):
         """
@@ -112,7 +120,7 @@ class BatteryManager:
             if len(samples) > 2:
                 samples.remove(min(samples))
                 samples.remove(max(samples))
-            
+
             if len(samples) > 0:
                 voltage = round(sum(samples) / len(samples) / 1000, 3)
             else:
@@ -147,17 +155,41 @@ class BatteryManager:
         if voltage <= keys[0]:
             return 0
 
-        # 寻找电压所在的区间
+        
         low = max(v for v in keys if v <= voltage)
         high = min(v for v in keys if v >= voltage)
 
         if low == high:
             return table[low]
 
-        # 线性插值计算
-        percent = table[low] + (table[high] - table[low]) * \
-            (voltage - low) / (high - low)
+        
+        percent = table[low] + (table[high] - table[low]) * (voltage - low) / (
+            high - low
+        )
         return int(percent)
+
+    def _smooth_percent(self, raw):
+        """
+        展示策略：单调不降（不因电压瞬时回升而增加）；仅当瞬时值低于当前展示时，
+        每轮最多下降 1%（与定时器周期一致，约 30s）。
+        """
+        if self._display_pct is None:
+            self._display_pct = raw
+            if self._display_pct < 0:
+                self._display_pct = 0
+            elif self._display_pct > 100:
+                self._display_pct = 100
+            return self._display_pct
+        if raw >= self._display_pct:
+            return self._display_pct
+        d = raw - self._display_pct
+        if d < -1:
+            d = -1
+        out = self._display_pct + d
+        if out < 0:
+            out = 0
+        self._display_pct = out
+        return out
 
     def update(self):
         """
@@ -165,7 +197,8 @@ class BatteryManager:
         计算电压、百分比和电量等级
         """
         voltage = self.get_voltage()
-        percent = self.voltage_to_percent(voltage)
+        raw_pct = self.voltage_to_percent(voltage)
+        percent = self._smooth_percent(raw_pct)
 
         if percent >= 80:
             gear = 4
@@ -179,7 +212,7 @@ class BatteryManager:
         self.bat_value = [voltage, percent, gear]
         return self.bat_value
 
-    # ------------------- 对外接口 -------------------
+    
 
     def get(self):
         """
@@ -192,24 +225,24 @@ class BatteryManager:
         """
         判断是否正在充电
         """
-        # 如果硬件IO支持，可以实时读取
-        # 这里假设初始化后状态不变，或者需要定期更新 charging 状态
-        if hasattr(self, 'charging_io') and self.charging_io:
+        
+        
+        if hasattr(self, "charging_io") and self.charging_io:
             try:
-                # 兼容性处理：如果 charging_io 是 list（某些固件版本可能出现），则无法读取
-                if hasattr(self.charging_io, 'read'):
+                
+                if hasattr(self.charging_io, "read"):
                     self.charging = not bool(self.charging_io.read())
                 else:
                     self.charging = False
             except Exception as e:
-                # 避免重复打印错误日志
-                if not hasattr(self, '_charging_error_logged'):
+                
+                if not hasattr(self, "_charging_error_logged"):
                     self._log.error("Read charging IO error: {}".format(e))
                     self._charging_error_logged = True
-                
+
         return self.charging
 
-    # ------------------- 内部 -------------------
+    
 
     def _timer_cb(self, args):
         """
@@ -228,5 +261,5 @@ class BatteryManager:
         """
         USB 插入/拔出回调
         """
-        # 驱动层暂不处理 USB 事件，仅留空接口
+        
         pass

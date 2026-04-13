@@ -1,0 +1,153 @@
+import gc
+import utime
+import machine
+import usys
+
+
+if "/usr" not in usys.path:
+    usys.path.append("/usr")
+
+from machine import Pin
+from app.battery_app import BatteryApp
+from app.mqtt_client import mqtt_start
+from driver.power_manager import PowerManager
+from app.positioning_app import PositioningApp
+from service.locator_service import LocatorService
+from service.basic_event_service import BasicEventService
+from usr.utils.logger import log_info, log_debug, log_warn, log_error
+from service.mode_service import ModeService
+from service.gnss_fix_profile_service import GnssFixProfileService
+from app.heartbeat_app import HeartbeatApp
+from service.triple_watchdog import TripleWatchdog, default_mqtt_idle_seconds
+from service.report_queue import report_queue_flush
+from service.ota_lifecycle import (
+    apply_boot_auto_sleep_policy,
+    init_ota_app_safely,
+    post_ota_startup_maintenance,
+    release_ota_reload_lock_after_boot,
+    report_version_on_boot,
+    try_inplace_ota_reload_in_loop,
+)
+
+
+from app.ota_app import OTAApp, APP_VERSION
+
+try:
+    from service import rollback_service
+except ImportError:
+    rollback_service = None
+
+
+def main():
+    """
+    程序入口
+    初始化各项服务和应用
+    """
+    log_info("System starting...")
+    try:
+        from service.cycle_log_service import on_boot
+
+        on_boot()
+    except Exception:
+        pass
+
+    _ota_reload_lock_pending = apply_boot_auto_sleep_policy()
+
+    try:
+        machine.io_set_volt(1)
+        utime.sleep(1)
+        ldo = Pin(Pin.GPIO39, Pin.OUT, Pin.PULL_DISABLE, 1)
+        log_info("Hardware power initialized (GPIO39 High, IO Volt 1)")
+
+        utime.sleep(1)
+    except Exception as e:
+        log_error("Error initializing power: {}".format(e))
+
+    BasicEventService()
+
+    ModeService(default_mode="Registration Model")
+
+    locator = LocatorService()
+
+    mqtt_client = mqtt_start()
+
+    log_info("Init PositioningApp...")
+    app = PositioningApp(mqtt_client)
+
+    GnssFixProfileService()
+
+    try:
+        mqtt_client.sync_registered_runtime_state()
+    except Exception:
+        pass
+
+    log_info("Init BatteryApp...")
+    bat_app = BatteryApp(mqtt_client)
+
+    hb_app = HeartbeatApp(mqtt_client)
+
+    wd = TripleWatchdog()
+    wd.start_hw_wdt()
+    wd.start_main_monitor()
+    mqtt_idle_s = default_mqtt_idle_seconds(mqtt_client)
+
+    init_ota_app_safely(mqtt_client, OTAApp)
+
+    report_version_on_boot(mqtt_client, APP_VERSION)
+
+    post_ota_startup_maintenance(rollback_service)
+
+    log_info("Vehicle tracker ready. Waiting for events...")
+
+    last_tick_print = utime.time()
+
+    if _ota_reload_lock_pending:
+        release_ota_reload_lock_after_boot()
+
+    while True:
+        try:
+            wd.tick_main()
+            if try_inplace_ota_reload_in_loop(wd, mqtt_client):
+                return
+
+            app.run_cycle()
+
+            bat_app.run_cycle()
+
+            hb_app.run_cycle()
+
+            if mqtt_client and not mqtt_client.connected:
+                mqtt_client.try_reconnect()
+
+                try:
+                    mqtt_client.maybe_recover_network()
+                except Exception:
+                    pass
+
+            if mqtt_client and mqtt_client.connected:
+                try:
+                    report_queue_flush(mqtt_client)
+                except Exception:
+                    pass
+
+            try:
+                wd.feed_all(mqtt_client, app, mqtt_idle_s)
+            except Exception as _wde:
+                log_warn("[Watchdog] feed_all failed: {}".format(_wde))
+
+            utime.sleep_ms(500)
+
+            if utime.time() - last_tick_print >= 30:
+                gc.collect()
+                log_debug("[System] Alive. Memory free: {} bytes".format(gc.mem_free()))
+                last_tick_print = utime.time()
+        except Exception as e:
+            import usys
+
+            log_error("[Main] Error in loop:")
+            usys.print_exception(e)
+            utime.sleep(1)
+
+
+if __name__ == "__main__" or __name__ == "main":
+    main()
