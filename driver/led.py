@@ -1,11 +1,13 @@
 import osTimer
 from machine import Pin
 
+
 class Led:
     """
     LED 驱动
     控制 LED 的开关和闪烁
     """
+
     def __init__(self, gpio, active_level=1):
         """
         :param gpio: GPIO 引脚号

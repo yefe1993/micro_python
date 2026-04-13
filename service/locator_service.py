@@ -1,0 +1,37 @@
+from driver.gnss_uart import GNSS
+from service.event_mesh import subscribe
+from usr.utils.logger import log_info
+
+
+class LocatorService:
+    """
+    定位服务层
+    封装 GNSS 驱动，通过 EventMesh 提供统一的定位能力
+    """
+
+    def __init__(self):
+        
+        self.locator = GNSS()
+
+        
+        subscribe("gnssEnable", self.on_enable)
+        subscribe("gnssGetData", self.on_get_data)
+
+    def on_enable(self, topic, msg):
+        """
+        处理 GNSS 开关指令
+        :param msg: bool, True=开启, False=关闭
+        """
+        if msg:
+            log_info("Enabling GNSS...")
+            self.locator.start()
+        else:
+            log_info("Disabling GNSS...")
+            self.locator.stop()
+
+    def on_get_data(self, topic, msg):
+        """
+        获取当前定位数据
+        :return: 字典格式的定位数据 或 None
+        """
+        return self.locator.get()
