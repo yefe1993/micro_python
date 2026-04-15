@@ -72,6 +72,18 @@ class QMA6100P(I2cUser):
         INT_CFG = 0x21
         REG_NVM = 0x33
         REG_RESET = 0x36
+        INT_EN0 = 0x16
+        INT_EN1 = 0x17
+        INT_EN2 = 0x18
+        INT1_MAP0 = 0x19
+        INT1_MAP1 = 0x1A
+        INT2_MAP0 = 0x1B
+        INT2_MAP1 = 0x1C
+        MOTION_CFG0 = 0x2C
+        MOTION_CFG1 = 0x2D
+        MOTION_CFG2 = 0x2E
+        MOTION_CFG3 = 0x2F
+        RST_MOTION_CFG = 0x30
 
     class RANGE:
         RANGE_2G = 0x01
@@ -97,6 +109,7 @@ class QMA6100P(I2cUser):
     class INTMAP:
         MAP_INT1 = 0
         MAP_INT2 = 1
+        MAP_BOTH = 2
 
     I2C_Address = 0x12
     DEVICE_ID = 0x09
@@ -110,6 +123,7 @@ class QMA6100P(I2cUser):
         self.extint = None
         self.user_cb = None
         self.int_map = self.INTMAP.MAP_INT1
+        self._zero_frame_discarded = False
 
     def soft_reset(self):
         reg_0x11 = 0
@@ -251,6 +265,83 @@ class QMA6100P(I2cUser):
 
         return acc_data
 
+    @staticmethod
+    def _is_near_zero_xyz(xyz, eps=0.05):
+        if not isinstance(xyz, list) or len(xyz) != 3:
+            return False
+        return abs(xyz[0]) <= eps and abs(xyz[1]) <= eps and abs(xyz[2]) <= eps
+
+    def read_acc_xyz_filtered(
+        self, window=3, sample_interval_ms=5, drop_first_zero=True, warmup_discard=1
+    ):
+        """
+        读取平滑后的三轴加速度（m/s²）：
+        1) 先丢弃 warmup_discard 帧预热数据（默认 1 帧）
+        2) 可选丢弃一次首帧近零值（常见于初始化后的第一帧）
+        3) 对连续多帧做简单均值滤波
+        失败时返回 []。
+        """
+        try:
+            window = int(window)
+        except Exception:
+            window = 3
+        try:
+            warmup_discard = int(warmup_discard)
+        except Exception:
+            warmup_discard = 1
+        if window < 1:
+            window = 1
+        if window > 10:
+            window = 10
+        if warmup_discard < 0:
+            warmup_discard = 0
+        if warmup_discard > 5:
+            warmup_discard = 5
+
+        for _ in range(warmup_discard):
+            _ = self.read_acc_xyz()
+            if sample_interval_ms > 0:
+                utime.sleep_ms(sample_interval_ms)
+
+        samples = []
+        max_read = window + 3
+        while len(samples) < window and max_read > 0:
+            xyz = self.read_acc_xyz()
+            max_read -= 1
+            if xyz == []:
+                if sample_interval_ms > 0:
+                    utime.sleep_ms(sample_interval_ms)
+                continue
+
+            if (
+                drop_first_zero
+                and not self._zero_frame_discarded
+                and self._is_near_zero_xyz(xyz)
+            ):
+                self._zero_frame_discarded = True
+                self._log.debug("drop first near-zero frame: {}".format(xyz))
+                if sample_interval_ms > 0:
+                    utime.sleep_ms(sample_interval_ms)
+                continue
+
+            samples.append(xyz)
+            if sample_interval_ms > 0 and len(samples) < window:
+                utime.sleep_ms(sample_interval_ms)
+
+        if not samples:
+            return []
+
+        acc_x = 0.0
+        acc_y = 0.0
+        acc_z = 0.0
+        for xyz in samples:
+            acc_x += xyz[0]
+            acc_y += xyz[1]
+            acc_z += xyz[2]
+
+        n = len(samples)
+        return [acc_x / n, acc_y / n, acc_z / n]
+
     def pin_int_init(self, intmap=INTMAP.MAP_INT1, active_level=LOW, pin_id=5, wakeup=False):
         """
         初始化中断引脚并注册内部回调。
@@ -321,6 +412,203 @@ class QMA6100P(I2cUser):
     def set_interrupt_callback(self, cb):
         """设置中断回调：cb(status_list_or_none)。"""
         self.user_cb = cb
+
+    def read_interrupt_status(self):
+        """
+        读取 0x09~0x0C 中断状态，并返回原始值与解析结果。
+        注意：根据芯片手册，读取状态寄存器会触发清除逻辑。
+        """
+        reg_data = self.read(self.REG.INT_STATUS_0, 4)
+        if reg_data == [] or len(reg_data) < 4:
+            return None
+        s0, s1, s2, s3 = reg_data[0], reg_data[1], reg_data[2], reg_data[3]
+        return {
+            "raw": reg_data,
+            "any_motion": bool(s0 & 0x07),
+            "any_motion_axis": {
+                "x": bool(s0 & 0x01),
+                "y": bool(s0 & 0x02),
+                "z": bool(s0 & 0x04),
+                "negative": bool(s0 & 0x08),
+            },
+            "no_motion": bool(s0 & 0x80),
+            "sig_motion": bool(s1 & 0x01),
+            "step": bool(s1 & 0x08),
+            "raise": bool(s1 & 0x02),
+            "hand_down": bool(s1 & 0x04),
+            "data_ready": bool(s2 & 0x10),
+            "fifo_full": bool(s2 & 0x20),
+            "fifo_wm": bool(s2 & 0x40),
+            "fifo_or": bool(s2 & 0x80),
+        }
+
+    def clear_interrupt_status(self):
+        """
+        清除中断状态：
+        通过读取 INT_STATUS(0x09~0x0C) 来清除状态位。
+        """
+        return self.read(self.REG.INT_STATUS_0, 4)
+
+    def configure_interrupt_mode(self, latch=False, latch_step=False, int_rd_clr=True):
+        """
+        配置中断工作模式（寄存器 0x21）：
+        - latch: LATCH_INT (bit0)
+        - latch_step: LATCH_INT_STEP (bit1)
+        - int_rd_clr: INT_RD_CLR (bit7)
+        """
+        v = self.read(self.REG.INT_CFG, 1)
+        if v == []:
+            return False
+        cfg = v[0]
+        if latch:
+            cfg |= 0x01
+        else:
+            cfg &= ~0x01
+        if latch_step:
+            cfg |= 0x02
+        else:
+            cfg &= ~0x02
+        if int_rd_clr:
+            cfg |= 0x80
+        else:
+            cfg &= ~0x80
+        return self.write(self.REG.INT_CFG, cfg) == 0
+
+    def _set_bits(self, reg_addr, mask, enable):
+        v = self.read(reg_addr, 1)
+        if v == []:
+            return False
+        reg_v = v[0]
+        reg_v = (reg_v | mask) if enable else (reg_v & (~mask & 0xFF))
+        return self.write(reg_addr, reg_v) == 0
+
+    def _map_int_source(self, map1_mask=0, map0_mask=0, map_to=INTMAP.MAP_INT1, enable=True):
+        if map_to not in (self.INTMAP.MAP_INT1, self.INTMAP.MAP_INT2, self.INTMAP.MAP_BOTH):
+            return False
+        ok = True
+        if map_to in (self.INTMAP.MAP_INT1, self.INTMAP.MAP_BOTH):
+            if map1_mask:
+                ok = ok and self._set_bits(self.REG.INT1_MAP1, map1_mask, enable)
+            if map0_mask:
+                ok = ok and self._set_bits(self.REG.INT1_MAP0, map0_mask, enable)
+        if map_to in (self.INTMAP.MAP_INT2, self.INTMAP.MAP_BOTH):
+            if map1_mask:
+                ok = ok and self._set_bits(self.REG.INT2_MAP1, map1_mask, enable)
+            if map0_mask:
+                ok = ok and self._set_bits(self.REG.INT2_MAP0, map0_mask, enable)
+        return ok
+
+    def enable_data_ready_interrupt(self, map_to=INTMAP.MAP_INT1, enable=True):
+        """
+        根据 Rev F 手册启用/关闭 DATA_READY 中断：
+        - INT_EN1[4] (0x17)
+        - INT1/INT2_MAP1[4] (0x1A/0x1C)
+        """
+        ok = self._set_bits(self.REG.INT_EN1, 0x10, enable)
+        ok = ok and self._map_int_source(map1_mask=0x10, map_to=map_to, enable=enable)
+        return ok
+
+    def enable_any_motion_interrupt(
+        self,
+        threshold=0x14,
+        duration=0,
+        enable_x=True,
+        enable_y=True,
+        enable_z=True,
+        map_to=INTMAP.MAP_INT1,
+        input_sel_acc=False,
+    ):
+        """
+        根据 Rev F 手册配置 ANY_MOT_INT：
+        - 使能位：INT_EN2[2:0] (0x18)
+        - 映射位：INTx_MAP1[0] (0x1A/0x1C)
+        - 阈值：MOTION_CFG2(0x2E)
+        - 持续时间：MOTION_CFG0[1:0](0x2C)
+        - 输入源选择：MOTION_CFG3[6](0x2F), 0=slope, 1=acc
+        - 与 SIG_MOT 互斥：MOTION_CFG3[0]=0
+        """
+        try:
+            th = int(threshold) & 0xFF
+            dur = int(duration) & 0x03
+        except Exception:
+            return False
+        axis_mask = (
+            (0x01 if enable_x else 0x00)
+            | (0x02 if enable_y else 0x00)
+            | (0x04 if enable_z else 0x00)
+        )
+        if axis_mask == 0:
+            return False
+
+        ok = self.write(self.REG.MOTION_CFG2, th) == 0
+        m0 = self.read(self.REG.MOTION_CFG0, 1)
+        if m0 == []:
+            return False
+        ok = ok and (self.write(self.REG.MOTION_CFG0, (m0[0] & 0xFC) | dur) == 0)
+        m3 = self.read(self.REG.MOTION_CFG3, 1)
+        if m3 == []:
+            return False
+        m3v = m3[0] & (~0x01 & 0xFF)
+        if input_sel_acc:
+            m3v |= 0x40
+        else:
+            m3v &= ~0x40
+        ok = ok and (self.write(self.REG.MOTION_CFG3, m3v) == 0)
+
+        ok = ok and self._set_bits(self.REG.INT_EN2, 0x07, False)
+        ok = ok and self._set_bits(self.REG.INT_EN2, axis_mask, True)
+        ok = ok and self._map_int_source(map1_mask=0x01, map_to=map_to, enable=True)
+        return ok
+
+    def enable_no_motion_interrupt(
+        self,
+        threshold=0x10,
+        duration=0x05,
+        enable_x=True,
+        enable_y=True,
+        enable_z=True,
+        map_to=INTMAP.MAP_INT1,
+    ):
+        """
+        根据 Rev F 手册配置 NO_MOT_INT：
+        - 使能位：INT_EN2[7:5] (0x18)
+        - 映射位：INTx_MAP1[7] (0x1A/0x1C)
+        - 阈值：MOTION_CFG1(0x2D)
+        - 持续时间：MOTION_CFG0[7:2](0x2C)
+        """
+        try:
+            th = int(threshold) & 0xFF
+            dur = int(duration) & 0x3F
+        except Exception:
+            return False
+        axis_mask = (
+            (0x20 if enable_x else 0x00)
+            | (0x40 if enable_y else 0x00)
+            | (0x80 if enable_z else 0x00)
+        )
+        if axis_mask == 0:
+            return False
+
+        ok = self.write(self.REG.MOTION_CFG1, th) == 0
+        m0 = self.read(self.REG.MOTION_CFG0, 1)
+        if m0 == []:
+            return False
+        ok = ok and (self.write(self.REG.MOTION_CFG0, (m0[0] & 0x03) | (dur << 2)) == 0)
+        ok = ok and self._set_bits(self.REG.INT_EN2, 0xE0, False)
+        ok = ok and self._set_bits(self.REG.INT_EN2, axis_mask, True)
+        ok = ok and self._map_int_source(map1_mask=0x80, map_to=map_to, enable=True)
+        return ok
+
+    def disable_motion_interrupts(self):
+        """
+        关闭 ANY_MOT / NO_MOT 中断与 pin 映射。
+        """
+        ok = True
+        ok = ok and self._set_bits(self.REG.INT_EN2, 0x07, False)
+        ok = ok and self._set_bits(self.REG.INT_EN2, 0xE0, False)
+        ok = ok and self._map_int_source(map1_mask=0x01, map_to=self.INTMAP.MAP_BOTH, enable=False)
+        ok = ok and self._map_int_source(map1_mask=0x80, map_to=self.INTMAP.MAP_BOTH, enable=False)
+        return ok
 
     def deinit_interrupt(self, clear_callback=True):
         """
