@@ -2,7 +2,7 @@
 GNSS 单次搜星超时与定位后保活：按本轮启动策略（HOT/WARM/COLD 等）下发，
 与心跳周期解耦；心跳间隔由 HeartbeatApp 按模式定时决定。
 
-订阅 GNSS/StartupMode（由 driver.gnss_uart.GNSS.start 在评估 aid 后同步发出）。
+订阅 GNSS/StartupMode（由 service.gnss.GNSS.start 在评估 aid 后同步发出）。
 """
 
 from service.event_mesh import subscribe, publish_sync
