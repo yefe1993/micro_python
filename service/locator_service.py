@@ -1,4 +1,4 @@
-from driver.gnss_uart import GNSS
+from service.gnss import GNSS
 from service.event_mesh import subscribe
 from usr.utils.logger import log_info
 
@@ -6,7 +6,7 @@ from usr.utils.logger import log_info
 class LocatorService:
     """
     定位服务层
-    封装 GNSS 驱动，通过 EventMesh 提供统一的定位能力
+    封装 GNSS 业务（service.gnss），通过 EventMesh 提供统一的定位能力
     """
 
     def __init__(self):
