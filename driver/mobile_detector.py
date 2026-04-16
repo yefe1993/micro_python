@@ -116,7 +116,7 @@ class QMA6100P(I2cUser):
     LOW = 0
     HIGH = 1
 
-    def __init__(self, i2cN=I2C.I2C0, group=1):
+    def __init__(self, i2cN=I2C.I2C1, group=0):
         super().__init__(self.I2C_Address, i2cN, group)
         self.chip_id = 0
         self.lsb_1g = 4096

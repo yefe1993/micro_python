@@ -3,6 +3,11 @@ import ujson
 from service.event_mesh import publish_sync, subscribe
 from service.device_info import get_device_id
 from service.report_queue import report_queue_refresh_quality
+from service.mode_constants import (
+    MODE_REGISTRATION,
+    MODE_POWER_SAVING,
+    MODE_FIND_CAR,
+)
 from usr.utils.logger import log_info, log_debug, log_warn
 from usr.utils.timeutil import rtc_unix_ts
 from usr.utils.cbor_min import dumps as cbor_dumps
@@ -10,9 +15,7 @@ from usr.utils.cbor_min import dumps as cbor_dumps
 
 HB_INTERVAL_NORMAL_S = 60
 HB_INTERVAL_POWER_SAVING_S = 120
-
-MODE_REGISTRATION = "Registration Model"
-
+HB_INTERVAL_FIND_CAR_S = 30
 
 class HeartbeatApp:
     """
@@ -57,8 +60,10 @@ class HeartbeatApp:
         except Exception as e:
             log_warn("[HB] GetMode failed, interval={}s:".format(HB_INTERVAL_NORMAL_S), e)
             return HB_INTERVAL_NORMAL_S
-        if mode == "power_saving":
+        if mode == MODE_POWER_SAVING:
             return HB_INTERVAL_POWER_SAVING_S
+        if mode == MODE_FIND_CAR:
+            return HB_INTERVAL_FIND_CAR_S
         return HB_INTERVAL_NORMAL_S
 
     def run_cycle(self):
