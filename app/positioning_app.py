@@ -108,7 +108,10 @@ class PositioningApp:
     def _mqtt_gnss_d_fields(data):
         """
         构造 t=loc 的 d 中 GNSS 标量字段。
-        speed（及浮点 acc）用定长十进制字符串写入，避免 ujson 打印 IEEE 浮点长尾。
+        speed（及浮点数值）用定长十进制字符串写入，避免 ujson 打印 IEEE 浮点长尾。
+        兼容两类 GNSS 数据：
+        - [lat, lng, speed, sat_used, snr_avg, hdop]
+        - [lat, lng, speed, acc]（兼容旧格式）
         """
         d = {}
         if not isinstance(data, (list, tuple)) or len(data) < 2:
@@ -116,18 +119,56 @@ class PositioningApp:
         lat, lng = data[0], data[1]
         d["lat"] = round(lat, 6) if isinstance(lat, float) else lat
         d["lng"] = round(lng, 6) if isinstance(lng, float) else lng
+        speed_num = None
+        hdop_num = None
         if len(data) >= 3:
             sp = data[2]
             if isinstance(sp, (int, float)):
+                speed_num = float(sp)
                 d["speed"] = "{:.2f}".format(float(sp))
             else:
                 d["speed"] = sp
-        if len(data) >= 4:
+        if len(data) >= 6:
+            su = data[3]
+            sa = data[4]
+            hd = data[5]
+            if isinstance(su, (int, float)):
+                d["sat_used"] = int(su)
+            else:
+                d["sat_used"] = su
+            if isinstance(sa, (int, float)):
+                d["snr_avg"] = "{:.2f}".format(float(sa))
+            else:
+                d["snr_avg"] = sa
+            if isinstance(hd, (int, float)):
+                hdop_num = float(hd)
+                d["hdop"] = "{:.2f}".format(float(hd))
+            else:
+                d["hdop"] = hd
+        elif len(data) >= 5:
+            su = data[3]
+            sa = data[4]
+            if isinstance(su, (int, float)):
+                d["sat_used"] = int(su)
+            else:
+                d["sat_used"] = su
+            if isinstance(sa, (int, float)):
+                d["snr_avg"] = "{:.2f}".format(float(sa))
+            else:
+                d["snr_avg"] = sa
+        elif len(data) >= 4:
             ac = data[3]
             if isinstance(ac, float):
                 d["acc"] = "{:.2f}".format(ac)
             else:
                 d["acc"] = ac
+        if (
+            speed_num is not None
+            and hdop_num is not None
+            and speed_num < 1.0
+            and hdop_num < 2.5
+        ):
+            d["speed"] = "0.00"
         return d
 
     @staticmethod

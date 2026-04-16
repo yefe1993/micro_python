@@ -7,7 +7,7 @@ from usr.driver.power_manager import PowerManager
 from usr.utils.logger import log_debug, log_info, log_warn, log_error
 
 from driver.gnss_uart import ATGM336H
-from service.event_mesh import publish_sync as _event_publish_sync
+from service.event_mesh import publish_sync as _event_publish_sync, subscribe as _event_subscribe
 
 
 class _LogShim:
@@ -55,6 +55,7 @@ class GNSS:
         }
         self._last_fix_path = "/usr/.gnss_last_fix.json"
         self._ctx_path = "/usr/.gnss_ctx.json"
+        self._aid_cache_path = "/usr/.gnss_aid_cache.json"
 
         self._hot_fix_max_age_s = 30 * 60
         self._hot_context_max_age_s = 5 * 60
@@ -63,10 +64,20 @@ class GNSS:
 
         self._sat_used_cache = 0
         self._snr_avg_cache = 0.0
+        self._hdop_cache = 99.9
 
         self._sat_stats_ts = 0
 
         self._sat_stats_ttl_s = 120
+
+        try:
+            _event_subscribe("System/TimeSync", self._on_time_sync)
+        except Exception:
+            pass
+        try:
+            _event_subscribe("GNSS/AidEpo", self._on_aid_epo)
+        except Exception:
+            pass
 
     def _is_rtc_time_valid(self):
         """
@@ -164,7 +175,7 @@ class GNSS:
     def _save_last_fix(self, data):
         """
         保存最近一次有效定位，供下次启动评估是否可 Hot/Warm。
-        data: [lat, lng, speed, sat_used, snr_avg]
+        data: [lat, lng, speed, sat_used, snr_avg, hdop]
         """
         try:
             if not isinstance(data, (list, tuple)) or len(data) < 2:
@@ -176,21 +187,179 @@ class GNSS:
                 return
             sat_used = 0
             snr_avg = 0.0
+            hdop = 99.9
             if len(data) >= 4 and isinstance(data[3], (int, float)):
                 sat_used = int(data[3])
             if len(data) >= 5 and isinstance(data[4], (int, float)):
                 snr_avg = float(data[4])
+            if len(data) >= 6 and isinstance(data[5], (int, float)):
+                hdop = float(data[5])
             obj = {
                 "lat": lat,
                 "lng": lng,
                 "ts": int(ts),
                 "sat_used": sat_used,
                 "snr_avg": snr_avg,
+                "hdop": hdop,
             }
             with open(self._last_fix_path, "w") as f:
                 f.write(ujson.dumps(obj))
         except Exception:
             pass
+
+    def _read_aid_cache(self):
+        try:
+            with open(self._aid_cache_path, "r") as f:
+                obj = ujson.loads(f.read() or "{}")
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+        return {}
+
+    def _write_aid_cache(self, obj):
+        if not isinstance(obj, dict):
+            return
+        try:
+            with open(self._aid_cache_path, "w") as f:
+                f.write(ujson.dumps(obj))
+        except Exception:
+            pass
+
+    def _update_aid_cache(self, patch):
+        if not isinstance(patch, dict):
+            return
+        obj = self._read_aid_cache()
+        obj.update(patch)
+        self._write_aid_cache(obj)
+
+    def _on_time_sync(self, topic, msg):
+        ts = self._rtc_now_ts()
+        if ts is None:
+            return False
+        src = "unknown"
+        if isinstance(msg, dict):
+            try:
+                src = str(msg.get("source", "unknown"))
+            except Exception:
+                src = "unknown"
+        self._update_aid_cache(
+            {"last_time_sync_ts": int(ts), "last_time_sync_source": src}
+        )
+        return True
+
+    def _on_aid_epo(self, topic, msg):
+        """
+        记录外部下发的可用 EPO/星历数据（字符串或 {"cmd": "..."}）。
+        具体注入指令由 _inject_cached_aid() 尝试执行。
+        """
+        cmd = None
+        if isinstance(msg, str):
+            cmd = msg.strip()
+        elif isinstance(msg, dict):
+            x = msg.get("cmd")
+            if isinstance(x, str):
+                cmd = x.strip()
+        if not cmd:
+            return False
+        now_ts = self._rtc_now_ts()
+        self._update_aid_cache(
+            {
+                "epo_cmd": cmd,
+                "epo_saved_ts": int(now_ts) if isinstance(now_ts, int) else None,
+            }
+        )
+        return True
+
+    def _build_time_aid_candidates(self):
+        """
+        构造候选时间辅助指令（不同固件兼容性存在差异，逐条尝试）。
+        """
+        try:
+            if hasattr(utime, "localtime_ex"):
+                t = utime.localtime_ex()
+            else:
+                t = utime.localtime()
+            y, mo, d, hh, mm, ss = (
+                int(t[0]),
+                int(t[1]),
+                int(t[2]),
+                int(t[3]),
+                int(t[4]),
+                int(t[5]),
+            )
+            yy = y % 100
+            return [
+                "PCAS11,{:04d},{:02d},{:02d},{:02d},{:02d},{:02d}".format(
+                    y, mo, d, hh, mm, ss
+                ),
+                "PCAS11,{:02d}{:02d}{:02d}.00,{:02d}{:02d}{:02d}".format(
+                    hh, mm, ss, d, mo, yy
+                ),
+            ]
+        except Exception:
+            return []
+
+    def _build_pos_aid_candidates(self):
+        """
+        从上次有效定位构造候选位置辅助指令。
+        """
+        last_fix, age_s = self._load_last_fix()
+        if not isinstance(last_fix, dict):
+            return []
+        try:
+            if age_s is None or int(age_s) < 0 or int(age_s) > 24 * 3600:
+                return []
+        except Exception:
+            return []
+        try:
+            lat = float(last_fix.get("lat"))
+            lng = float(last_fix.get("lng"))
+        except Exception:
+            return []
+        return [
+            "PCAS12,{:.6f},{:.6f},0.0".format(lat, lng),
+            "PCAS12,{:.6f},{:.6f}".format(lat, lng),
+        ]
+
+    def _send_aid_nmea_candidates(self, candidates, tag):
+        if not isinstance(candidates, list) or not candidates:
+            return False
+        for body in candidates:
+            try:
+                self.dev.write(self.dev.nmea(body))
+                self._log.info("AID {} injected: {}".format(tag, body))
+                utime.sleep_ms(100)
+                return True
+            except Exception as e:
+                self._log.warn("AID {} inject failed [{}]: {}".format(tag, body, e))
+        return False
+
+    def _inject_cached_aid(self):
+        """
+        在启动定位前尝试注入辅助信息：
+        1) 已同步 RTC 时间
+        2) 上次有效定位
+        3) 缓存的 EPO/星历命令（若有）
+        任一失败不影响后续定位流程。
+        """
+        if self._is_rtc_time_valid():
+            self._send_aid_nmea_candidates(self._build_time_aid_candidates(), "time")
+        self._send_aid_nmea_candidates(self._build_pos_aid_candidates(), "last_fix")
+
+        cache = self._read_aid_cache()
+        epo_cmd = cache.get("epo_cmd") if isinstance(cache, dict) else None
+        if isinstance(epo_cmd, str) and epo_cmd:
+            try:
+                body = epo_cmd.strip()
+                if body.startswith("$"):
+                    self.dev.write(body + ("\r\n" if not body.endswith("\r\n") else ""))
+                else:
+                    self.dev.write(self.dev.nmea(body))
+                self._log.info("AID epo injected.")
+                utime.sleep_ms(100)
+            except Exception as e:
+                self._log.warn("AID epo inject failed: {}".format(e))
 
     def _evaluate_startup_mode(self):
         """
@@ -311,8 +480,8 @@ class GNSS:
 
     def _extract_sat_stats(self, raw):
         """
-        从 NMEA 数据中提取卫星使用数量和平均信噪比
-        对应上报里的 sat_used / snr_avg
+        从 NMEA 数据中提取卫星使用数量、平均信噪比、HDOP
+        对应上报里的 sat_used / snr_avg / hdop
         sat_used 优先来自 GSA（参与解算）；若无 GSA 或解析为 0，则用 GSV 本句内
         带 PRN 的卫星槽位数近似「可见星数」（部分模块只发 GSV 不发 GSA）
         """
@@ -320,13 +489,16 @@ class GNSS:
         snr_sum = 0.0
         snr_cnt = 0
         gsv_slot_cnt = 0
+        hdop = 99.9
 
         for line in self._split_nmea_lines(raw):
             if not line.startswith("$"):
                 continue
             line = self._nmea_line_body(line)
 
-            if self._starts_with_any(line, ("$GPGSA", "$GNGSA", "$BDGSA", "$GLGSA")):
+            if self._starts_with_any(
+                line, ("$GPGSA", "$GNGSA", "$BDGSA", "$GLGSA", "$GAGSA")
+            ):
                 parts = line.split(",")
                 used = 0
                 for i in range(3, min(len(parts), 15)):
@@ -335,8 +507,17 @@ class GNSS:
                         used += 1
                 if used > 0:
                     sat_used = used
+                if len(parts) >= 17:
+                    try:
+                        hd = float(parts[16].strip() if parts[16] else "")
+                        if hd > 0:
+                            hdop = round(hd, 1)
+                    except Exception:
+                        pass
 
-            if self._starts_with_any(line, ("$GPGSV", "$GNGSV", "$BDGSV", "$GLGSV")):
+            if self._starts_with_any(
+                line, ("$GPGSV", "$GNGSV", "$BDGSV", "$GLGSV", "$GAGSV")
+            ):
                 parts = line.split(",")
                 idx = 4
                 while idx + 3 < len(parts):
@@ -363,22 +544,24 @@ class GNSS:
         if sat_used <= 0 and snr_cnt > 0:
             sat_used = snr_cnt
 
-        return sat_used, snr_avg
+        return sat_used, snr_avg, hdop
 
     def parse(self, raw):
         """
         解析 NMEA GNRMC 语句
         :param raw: 原始串口数据
         :return: 解析后的定位数组 或 None
-                 [lat, lng, speed, sat_used, snr_avg]
+                 [lat, lng, speed, sat_used, snr_avg, hdop]
         """
-        sat_used, snr_avg = self._extract_sat_stats(raw)
+        sat_used, snr_avg, hdop = self._extract_sat_stats(raw)
 
         if sat_used > 0:
             self._sat_used_cache = sat_used
         if snr_avg > 0:
             self._snr_avg_cache = snr_avg
-        if sat_used > 0 or snr_avg > 0:
+        if hdop > 0 and hdop < 99:
+            self._hdop_cache = hdop
+        if sat_used > 0 or snr_avg > 0 or (hdop > 0 and hdop < 99):
             try:
                 self._sat_stats_ts = utime.time()
             except Exception:
@@ -397,13 +580,17 @@ class GNSS:
                 sat_used = self._sat_used_cache
             if snr_avg <= 0:
                 snr_avg = self._snr_avg_cache
+            if hdop <= 0 or hdop >= 99:
+                hdop = self._hdop_cache
         else:
             if sat_used <= 0 and self._sat_used_cache > 0:
                 sat_used = self._sat_used_cache
             if snr_avg <= 0 and self._snr_avg_cache > 0.0:
                 snr_avg = self._snr_avg_cache
+            if (hdop <= 0 or hdop >= 99) and self._hdop_cache > 0:
+                hdop = self._hdop_cache
 
-        rmc_prefixes = ("$GNRMC", "$GPRMC", "$GLRMC", "$BDRMC")
+        rmc_prefixes = ("$GNRMC", "$GPRMC", "$GLRMC", "$BDRMC", "$GARMC")
         for line in self._split_nmea_lines(raw):
             if not line or not self._starts_with_any(line, rmc_prefixes):
                 continue
@@ -433,7 +620,7 @@ class GNSS:
                 speed = float(parts[7]) * 1.852 if parts[7] else 0.0
                 speed = round(speed, 2)
 
-                return [lat, lng, speed, sat_used, snr_avg]
+                return [lat, lng, speed, sat_used, snr_avg, hdop]
             except ValueError:
                 continue
 
@@ -500,6 +687,11 @@ class GNSS:
                     self._log.warn("Device config (PCAS05) not available")
             except Exception as e:
                 self._log.warn("PCAS05 query failed: {}".format(e))
+
+            try:
+                self._inject_cached_aid()
+            except Exception as e:
+                self._log.warn("Inject cached aid failed: {}".format(e))
 
             while self.running:
                 try:
