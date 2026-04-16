@@ -1,6 +1,7 @@
 import utime
 import ujson
 from service.event_mesh import subscribe, publish_sync
+from service.mode_constants import MODE_FIND_CAR
 from driver.lbs import LBS
 from service.cycle_log_service import record_gnss_attempt, gnss_attempt_open
 from usr.utils.logger import log_info, log_debug, log_warn, log_error
@@ -13,7 +14,13 @@ class PositioningApp:
     定位业务应用层
     负责协调 GNSS、MQTT 和 LED/Buzzer
     实现定位采集；周期与心跳同步（由 Positioning/Trigger 触发）
+    同时内置寻车模式：
+    - mode=find_car 时保持 GNSS 常开
+    - 有 GPS 信号时每 5 秒上报一次定位
     """
+
+    FIND_CAR_REPORT_INTERVAL_S = 5
+    FIND_CAR_KEEP_GNSS_INTERVAL_S = 2
 
     def __init__(self, mqtt_client):
         """
@@ -66,6 +73,9 @@ class PositioningApp:
         
         self._gnss_attempt_open_ts = None
         self._gnss_attempt_method = None  
+        self._find_car_active = False
+        self._find_car_last_report_ts = 0
+        self._find_car_last_keep_gnss_ts = 0
 
     @staticmethod
     def _cell_d_fields(data):
@@ -325,6 +335,62 @@ class PositioningApp:
                 self._once = None
                 self._trigger_pending = False
 
+    def _is_find_car_mode(self):
+        try:
+            mode = publish_sync("System/GetMode", None)
+        except Exception:
+            mode = None
+        return mode == MODE_FIND_CAR
+
+    def _enter_find_car_mode(self):
+        if self._find_car_active:
+            return
+        self._find_car_active = True
+        self._find_car_last_report_ts = 0
+        self._find_car_last_keep_gnss_ts = 0
+        try:
+            publish_sync("gnssEnable", True)
+        except Exception as e:
+            log_warn("[Pos][FindCar] gnssEnable on failed: {}".format(e))
+        log_info("[Pos][FindCar] entered")
+
+    def _exit_find_car_mode(self):
+        if not self._find_car_active:
+            return
+        self._find_car_active = False
+        self._find_car_last_report_ts = 0
+        self._find_car_last_keep_gnss_ts = 0
+        try:
+            publish_sync("gnssEnable", False)
+        except Exception as e:
+            log_warn("[Pos][FindCar] gnssEnable off failed: {}".format(e))
+        log_info("[Pos][FindCar] exited")
+
+    def _run_find_car_cycle(self, now):
+        self._enter_find_car_mode()
+        if (
+            not self._find_car_last_keep_gnss_ts
+            or (now - self._find_car_last_keep_gnss_ts)
+            >= self.FIND_CAR_KEEP_GNSS_INTERVAL_S
+        ):
+            try:
+                publish_sync("gnssEnable", True)
+                self._find_car_last_keep_gnss_ts = now
+            except Exception:
+                pass
+        if (
+            self._find_car_last_report_ts
+            and (now - self._find_car_last_report_ts) < self.FIND_CAR_REPORT_INTERVAL_S
+        ):
+            return
+        data = publish_sync("gnssGetData")
+        if not data:
+            return
+        self._publish_standalone_loc(
+            data, "loc", loc_once=0, extra_d={"find_car": 1}
+        )
+        self._find_car_last_report_ts = now
+
     
 
     def recover_if_gnss_stuck(self, grace_s=90):
@@ -374,10 +440,14 @@ class PositioningApp:
         业务主循环 (非阻塞)
         需在 main.py 中周期性调用
         """
+        now = utime.time()
+        if self._is_find_car_mode():
+            self._run_find_car_cycle(now)
+            return
+        self._exit_find_car_mode()
+
         if not self.running and self._once is None:
             return
-
-        now = utime.time()
 
         if self.state == "IDLE":
             
@@ -541,7 +611,7 @@ class PositioningApp:
                 publish_sync("gnssEnable", False)
                 self.state = "IDLE"
 
-    def _publish_standalone_loc(self, data, loc_type="loc"):
+    def _publish_standalone_loc(self, data, loc_type="loc", loc_once=1, extra_d=None):
         """
         即时单次定位专用上报：仅 t（loc|cell）+ d + ts，不含心跳等其它字段。
         """
@@ -557,7 +627,12 @@ class PositioningApp:
                     d.update(self._mqtt_gnss_d_fields(data))
                 else:
                     d["raw"] = data
-            payload = {"t": loc_type, "d": d, "ts": ts, "loc_once": 1}
+            if isinstance(extra_d, dict):
+                try:
+                    d.update(extra_d)
+                except Exception:
+                    pass
+            payload = {"t": loc_type, "d": d, "ts": ts, "loc_once": int(loc_once)}
             if self.mqtt:
                 self.mqtt.publish_telemetry(cbor_dumps(payload))
             try:

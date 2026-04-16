@@ -18,17 +18,35 @@ except Exception:
 
 from service.event_mesh import subscribe
 from service.cycle_log_service import record_mode_switch
+from service.mode_constants import (
+    MODE_REGISTRATION,
+    MODE_NORMAL,
+    MODE_POWER_SAVING,
+    MODE_FIND_CAR,
+)
 
 MODE_PERSIST_PATH = "/usr/.device_mode.json"
 
 REGISTERED_FLAG_PATH = "/usr/.registered_flag"
 
-_PERSISTABLE = frozenset(("normal", "power_saving"))
+# 模式白名单：统一管理所有合法模式
+_ALLOWED_MODES = frozenset(
+    (MODE_REGISTRATION, MODE_NORMAL, MODE_POWER_SAVING, MODE_FIND_CAR)
+)
+
+# 持久化策略表：True=写入持久化，False=仅内存态
+_PERSIST_POLICY = {
+    MODE_REGISTRATION: False,
+    MODE_NORMAL: True,
+    MODE_POWER_SAVING: True,
+    MODE_FIND_CAR: False,
+}
 
 
 class ModeService:
     def __init__(self, default_mode="normal"):
-        self._mode = default_mode or "normal"
+        default_v = default_mode or MODE_NORMAL
+        self._mode = default_v if default_v in _ALLOWED_MODES else MODE_NORMAL
         self._load_persisted()
         subscribe("System/SetMode", self._on_set_mode)
         subscribe("System/GetMode", self._on_get_mode)
@@ -58,7 +76,11 @@ class ModeService:
             if not isinstance(obj, dict):
                 return
             m = obj.get("mode")
-            if isinstance(m, str) and m in _PERSISTABLE:
+            if (
+                isinstance(m, str)
+                and m in _ALLOWED_MODES
+                and bool(_PERSIST_POLICY.get(m, False))
+            ):
                 self._mode = m
         except Exception:
             pass
@@ -66,7 +88,7 @@ class ModeService:
     def _persist(self, mode_str):
         if uos is None:
             return
-        if mode_str not in _PERSISTABLE:
+        if not bool(_PERSIST_POLICY.get(mode_str, False)):
             return
         try:
             try:
@@ -98,12 +120,14 @@ class ModeService:
 
     def _on_set_mode(self, topic, msg):
         if isinstance(msg, str) and msg:
-            
-            if (not self._is_registered()) and msg != "Registration Model":
-                self._mode = "Registration Model"
+            if msg not in _ALLOWED_MODES:
+                return self._mode
+
+            if (not self._is_registered()) and msg != MODE_REGISTRATION:
+                self._mode = MODE_REGISTRATION
                 return self._mode
             self._mode = msg
-            if msg in _PERSISTABLE:
+            if bool(_PERSIST_POLICY.get(msg, False)):
                 self._persist(msg)
             
             try:

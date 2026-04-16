@@ -11,6 +11,12 @@ from umqtt import MQTTClient
 from service.event_mesh import publish_sync
 from service.device_info import get_device_id
 from service.cycle_log_service import record_mqtt_connect_attempt
+from service.mode_constants import (
+    MODE_REGISTRATION,
+    MODE_NORMAL,
+    MODE_POWER_SAVING,
+    MODE_FIND_CAR,
+)
 from usr.utils.logger import log_info, log_debug, log_warn, log_error
 from usr.utils.timeutil import rtc_unix_ts
 from usr.utils.cbor_min import dumps as cbor_dumps
@@ -242,18 +248,18 @@ class MQTTClientApp:
             cur = cur.strip()
         if cur == "find_pet":
             try:
-                publish_sync("System/SetMode", "normal")
+                publish_sync("System/SetMode", MODE_NORMAL)
             except Exception:
                 pass
-            cur = "normal"
+            cur = MODE_NORMAL
 
-        if cur is None or cur == "Registration Model":
+        if cur is None or cur == MODE_REGISTRATION:
             try:
-                publish_sync("System/SetMode", "normal")
+                publish_sync("System/SetMode", MODE_NORMAL)
             except Exception:
                 pass
-            cur = "normal"
-        if cur in ("normal", "power_saving"):
+            cur = MODE_NORMAL
+        if cur in (MODE_NORMAL, MODE_POWER_SAVING):
             try:
                 publish_sync("Positioning/Start", True)
             except Exception:
@@ -711,7 +717,7 @@ class MQTTClientApp:
             cur_mode = None
         if isinstance(cur_mode, str):
             cur_mode = cur_mode.strip()
-        if cur_mode == "Registration Model" and not (
+        if cur_mode == MODE_REGISTRATION and not (
             t == "reg" and (cmd == "register" or cmd == "reg")
         ):
             self._mqtt_ctrl_publish_error(
@@ -736,9 +742,9 @@ class MQTTClientApp:
                 cur_mode = None
             if isinstance(cur_mode, str):
                 cur_mode = cur_mode.strip()
-            if cur_mode == "Registration Model":
+            if cur_mode == MODE_REGISTRATION:
                 try:
-                    publish_sync("System/SetMode", "normal")
+                    publish_sync("System/SetMode", MODE_NORMAL)
                 except Exception:
                     pass
                 try:
@@ -759,7 +765,7 @@ class MQTTClientApp:
 
         try:
             if self._registered:
-                publish_sync("System/SetMode", "normal")
+                publish_sync("System/SetMode", MODE_NORMAL)
         except Exception:
             pass
         if self._registered:
@@ -792,34 +798,74 @@ class MQTTClientApp:
             cur_mode = publish_sync("System/GetMode")
         except Exception:
             cur_mode = None
-        if cmd == "normal":
-            if cur_mode == "normal":
-                log_debug("[MQTT] Mode normal ignored (already in normal)")
-                return
-            log_info("[MQTT] Enabling Normal Mode")
-            try:
-                publish_sync("System/SetMode", "normal")
-            except Exception:
-                pass
-            publish_sync("Buzzer/once", 1)
-            publish_sync("Positioning/Start", True)
-            self._mqtt_ctrl_publish_ack("mode", cmd, val, ok=1)
+        mode_actions = {
+            "normal": {
+                "target_mode": MODE_NORMAL,
+                "same_mode_msg": "[MQTT] Mode normal ignored (already in normal)",
+                "enable_msg": "[MQTT] Enabling Normal Mode",
+                "post_actions": [("Buzzer/once", 1), ("Positioning/Start", True)],
+                "ack_on_same_mode": False,
+                "same_mode_extra": None,
+            },
+            "power_saving": {
+                "target_mode": MODE_POWER_SAVING,
+                "same_mode_msg": "[MQTT] Mode power_saving ignored (already in power_saving)",
+                "enable_msg": "[MQTT] Enabling Power Saving Mode",
+                "post_actions": [("Buzzer/once", 0.2)],
+                "ack_on_same_mode": False,
+                "same_mode_extra": None,
+            },
+            "find_car": {
+                "target_mode": MODE_FIND_CAR,
+                "same_mode_msg": "[MQTT] Mode find_car ignored (already in find_car)",
+                "enable_msg": "[MQTT] Enabling Find Car Mode",
+                "post_actions": [("Buzzer/multiple", [3, 0.2])],
+                "ack_on_same_mode": True,
+                "same_mode_extra": {"already": 1},
+            },
+            "find_car_off": {
+                "target_mode": MODE_NORMAL,
+                "same_mode_msg": "[MQTT] Mode find_car_off ignored (not in find_car)",
+                "enable_msg": "[MQTT] Disabling Find Car Mode -> normal",
+                "post_actions": [],
+                "ack_on_same_mode": True,
+                "same_mode_extra": {"already_off": 1},
+                "same_mode_check": lambda current: current != MODE_FIND_CAR,
+            },
+        }
+        action = mode_actions.get(cmd)
+        if action is None:
+            self._mqtt_ctrl_publish_error("unknown_mode_cmd", {"cmd": cmd})
             return
-        if cmd == "power_saving":
-            if cur_mode == "power_saving":
-                log_debug(
-                    "[MQTT] Mode power_saving ignored (already in power_saving)"
+
+        same_mode_check = action.get("same_mode_check")
+        if same_mode_check is None:
+            is_same_mode = cur_mode == action["target_mode"]
+        else:
+            try:
+                is_same_mode = bool(same_mode_check(cur_mode))
+            except Exception:
+                is_same_mode = False
+        if is_same_mode:
+            log_debug(action["same_mode_msg"])
+            if action.get("ack_on_same_mode"):
+                self._mqtt_ctrl_publish_ack(
+                    "mode", cmd, val, ok=1, extra=action.get("same_mode_extra")
                 )
-                return
-            log_info("[MQTT] Enabling Power Saving Mode")
+            return
+
+        log_info(action["enable_msg"])
+        try:
+            publish_sync("System/SetMode", action["target_mode"])
+        except Exception:
+            pass
+        for topic, payload in action.get("post_actions", []):
             try:
-                publish_sync("System/SetMode", "power_saving")
+                publish_sync(topic, payload)
             except Exception:
                 pass
-            publish_sync("Buzzer/once", 0.2)
-            self._mqtt_ctrl_publish_ack("mode", cmd, val, ok=1)
-            return
-        self._mqtt_ctrl_publish_error("unknown_mode_cmd", {"cmd": cmd})
+        self._mqtt_ctrl_publish_ack("mode", cmd, val, ok=1)
+        return
 
     def _mqtt_handle_ota(self, cmd, val):
         body = self._mqtt_strip_ctrl_meta(val)

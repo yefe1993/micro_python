@@ -7,11 +7,11 @@ import usys
 if "/usr" not in usys.path:
     usys.path.append("/usr")
 
-from machine import Pin
 from app.battery_app import BatteryApp
 from app.mqtt_client import mqtt_start
 from driver.power_manager import PowerManager
 from app.positioning_app import PositioningApp
+from app.vehicle_motion_app import VehicleMotionApp
 from service.locator_service import LocatorService
 from service.basic_event_service import BasicEventService
 from usr.utils.logger import log_info, log_debug, log_warn, log_error
@@ -56,8 +56,7 @@ def main():
     try:
         machine.io_set_volt(1)
         utime.sleep(1)
-        ldo = Pin(Pin.GPIO39, Pin.OUT, Pin.PULL_DISABLE, 1)
-        log_info("Hardware power initialized (GPIO39 High, IO Volt 1)")
+        log_info("Hardware power initialized (IO Volt 1)")
 
         utime.sleep(1)
     except Exception as e:
@@ -85,6 +84,7 @@ def main():
     bat_app = BatteryApp(mqtt_client)
 
     hb_app = HeartbeatApp(mqtt_client)
+    vehicle_motion_app = VehicleMotionApp()
 
     wd = TripleWatchdog()
     wd.start_hw_wdt()
@@ -115,6 +115,7 @@ def main():
             bat_app.run_cycle()
 
             hb_app.run_cycle()
+            vehicle_motion_app.run_cycle()
 
             if mqtt_client and not mqtt_client.connected:
                 mqtt_client.try_reconnect()
