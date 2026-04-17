@@ -280,6 +280,13 @@ class MQTTClientApp:
             self.connected = True
             self._touch_activity()
             log_info("MQTT connected and subscribed to", self.sub_topic)
+            try:
+                publish_sync(
+                    "System/TimeSync",
+                    {"source": "mqtt_connected", "ts": rtc_unix_ts()},
+                )
+            except Exception:
+                pass
             
             try:
                 record_mqtt_connect_attempt(True, ts=attempt_ts)
@@ -292,8 +299,8 @@ class MQTTClientApp:
                 if ntptime.settime(timezone=8) == 0:
                     log_info("[MQTT] NTP time sync OK")
                     
+                    ts_rtc = rtc_unix_ts()
                     if hasattr(utime, "mktime_ex"):
-                        ts_rtc = rtc_unix_ts()
                         log_info(
                             "[MQTT] RTC-based timestamp for report: {}".format(ts_rtc)
                         )
@@ -305,6 +312,13 @@ class MQTTClientApp:
                                     ts_boot
                                 )
                             )
+                    try:
+                        publish_sync(
+                            "System/TimeSync",
+                            {"source": "mqtt_ntp", "ts": ts_rtc},
+                        )
+                    except Exception:
+                        pass
                 else:
                     log_warn("[MQTT] NTP time sync failed")
             except Exception as ntp_e:
