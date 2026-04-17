@@ -355,6 +355,32 @@ def record_charging_end(ts=None):
     _atomic_save_cbor(STATE_PATH, st)
 
 
+def record_vehicle_event(kind, data=None, ts=None):
+    """
+    车辆运动/工况/业务状态等事件写入周期日志。
+    :param kind: 事件类别，如 motion_change、harsh_dynamics、vehicle_state
+    :param data: 可选详情（须可被 CBOR 序列化）；会过滤 ts_ms/reason/event_level 字段，
+                 且 lin_mag_mps2 统一保留两位小数
+    :param ts: Unix 秒时间戳，默认当前 RTC
+    """
+    if ts is None:
+        ts = rtc_unix_ts_int()
+    if not isinstance(kind, str) or not kind:
+        return
+    body = {"kind": kind}
+    if isinstance(data, dict) and data:
+        for k, v in data.items():
+            if k in ("ts_ms", "reason", "event_level"):
+                continue
+            if k == "lin_mag_mps2":
+                try:
+                    v = round(float(v), 2)
+                except Exception:
+                    pass
+            body[k] = v
+    _enqueue_event({"etype": "vehicle_event", "ts": int(ts), "data": body})
+
+
 def record_watchdog_trigger(reason=None, ts=None):
     if ts is None:
         ts = rtc_unix_ts_int()
@@ -502,6 +528,7 @@ def _aggregate_for_payload(items):
         "watchdog_triggers": [],
         "reset_causes": [],
         "device_reboots": [],
+        "vehicle_events": [],
     }
     for ev in items:
         if not isinstance(ev, dict):
@@ -557,6 +584,23 @@ def _aggregate_for_payload(items):
                         "total_reboots": int(data.get("total_reboots", 0) or 0),
                     }
                 )
+        elif etype == "vehicle_event":
+            if isinstance(data, dict):
+                row = dict(data)
+                # 历史存量兼容：即使旧数据里有 ts_ms/reason/event_level，上报前也移除
+                try:
+                    row.pop("ts_ms", None)
+                    row.pop("reason", None)
+                    row.pop("event_level", None)
+                except Exception:
+                    pass
+                if "lin_mag_mps2" in row:
+                    try:
+                        row["lin_mag_mps2"] = round(float(row.get("lin_mag_mps2")), 2)
+                    except Exception:
+                        pass
+                row["ts"] = ts
+                out["vehicle_events"].append(row)
     return out
 
 
@@ -628,6 +672,7 @@ def report_and_clear_cycle_logs(mqtt_app, token=None, max_events=None):
             "watchdog_trigger_count": len(agg["watchdog_triggers"]),
             "reset_cause_count": len(agg["reset_causes"]),
             "device_reboot_count": len(agg["device_reboots"]),
+            "vehicle_event_count": len(agg["vehicle_events"]),
         }
 
         payload_d = {

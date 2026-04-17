@@ -2,6 +2,7 @@ import utime
 
 from usr.service.event_mesh import subscribe, publish_async
 from usr.utils.logger import log_info, log_warn
+from service.cycle_log_service import record_vehicle_event
 
 
 class VehicleStateMachineService:
@@ -79,6 +80,21 @@ class VehicleStateMachineService:
         }
         publish_async("VehicleState/Changed", payload)
         publish_async("Vehicle/StateChanged", payload)
+        if new_state in (self.STATE_DRIVING, self.STATE_STOPPED, self.STATE_PARKED):
+            state_label = "stop" if new_state == self.STATE_STOPPED else new_state
+            try:
+                record_vehicle_event(
+                    "vehicle_state",
+                    {
+                        "state": state_label,
+                        "old_state": old_state,
+                        "new_state": new_state,
+                        "reason": reason,
+                        "ts_ms": self._last_change_ms,
+                    },
+                )
+            except Exception:
+                pass
         log_info("[VehicleState] {} -> {} ({})".format(old_state, new_state, reason))
 
     def _set_state(self, new_state, reason):

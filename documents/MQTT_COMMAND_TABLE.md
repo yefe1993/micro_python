@@ -200,3 +200,17 @@
 }
 ```
 
+### 6.7 获取周期日志
+```json
+{
+  "type": "act",
+  "cmd": "report_cycle_logs",
+  "val": {
+    "token": "log-20260416-0007",
+    "max_events": 100
+  }
+}
+```
+
+> 说明：当前实现中“获取周期日志”命令名是 `report_cycle_logs`，设备会执行“上报并清理”。
+

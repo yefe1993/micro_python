@@ -1,7 +1,11 @@
 from service.event_mesh import publish_sync
+from service.device_info import get_device_id
 from service.imu_motion_service import ImuMotionService
+from service.report_queue import report_queue_refresh_quality
 from service.vehicle_state_machine_service import VehicleStateMachineService
-from usr.utils.logger import log_info
+from usr.utils.logger import log_info, log_warn
+from usr.utils.timeutil import rtc_unix_ts
+from usr.utils.cbor_min import dumps as cbor_dumps
 
 
 class VehicleMotionApp:
@@ -12,10 +16,33 @@ class VehicleMotionApp:
     - 非注册模式下开启并运行运动检测与车辆状态机
     """
 
-    def __init__(self):
-        self.motion_service = ImuMotionService()
+    def __init__(self, mqtt_client=None):
+        self.mqtt = mqtt_client
+        self.motion_service = ImuMotionService(
+            config={"impact_telemetry_cb": self._on_impact_telemetry}
+        )
         self.vehicle_state_service = VehicleStateMachineService()
         self._motion_enabled_by_mode = None
+
+    def _on_impact_telemetry(self, event_payload):
+        if not self.mqtt or not isinstance(event_payload, dict):
+            return
+        try:
+            lin_mag = event_payload.get("lin_mag_mps2")
+            if lin_mag is not None:
+                lin_mag = round(float(lin_mag), 2)
+            d = {
+                "device_id": get_device_id(),
+                "kind": event_payload.get("kind", "impact_collision"),
+                "lin_mag_mps2": lin_mag,
+                "imu_state": event_payload.get("state"),
+            }
+            payload = {"t": "impact", "d": d, "ts": rtc_unix_ts()}
+            report_queue_refresh_quality(self.mqtt)
+            self.mqtt.publish_telemetry(cbor_dumps(payload))
+            log_info("[VehicleMotionApp] Impact hint published (MQTT data)")
+        except Exception as e:
+            log_warn("[VehicleMotionApp] Impact telemetry failed:", e)
 
     def _should_enable_motion(self):
         try:
