@@ -6,6 +6,7 @@ from machine import I2C
 from usr.service.event_mesh import subscribe, publish_async
 from usr.driver.mobile_detector import QMA6100P
 from usr.utils.logger import log_info, log_warn, log_error
+from service.cycle_log_service import record_vehicle_event
 
 
 class ImuMotionService:
@@ -15,12 +16,19 @@ class ImuMotionService:
     2) 中断异常时自动回退到轮询兜底
     3) 对外提供状态查询、配置更新、状态变化事件，便于后续状态机接入
     4) 可选：合成线性加速度模长 |a_lin|（慢速估计重力）检测「剧烈事件」，不区分急加速/急刹
+    5) 可选：「轻微事件」——仅 IMU 判定为静止时检测较小扰动（如驻车时的轻碰/关门振动）
+    6) 事件分级（event_level）：撞击(3) > 剧烈(2) > 轻微(1)；同一 run_cycle 内仅发布最高一级，避免并发重复
     """
 
     STATE_UNKNOWN = "unknown"
     STATE_MOVING = "moving"
     STATE_STATIONARY = "stationary"
     STATE_FAULT = "fault"
+
+    # 运动事件分级：同一次 run_cycle 内仅发布最高一级（撞击 > 剧烈 > 轻微）
+    EVENT_LEVEL_MINOR = 1
+    EVENT_LEVEL_HARSH = 2
+    EVENT_LEVEL_IMPACT = 3
 
     DEFAULT_CONFIG = {
         "enabled": True,
@@ -54,7 +62,7 @@ class ImuMotionService:
         # 每周期用本周期采样均值更新重力估计：g = alpha*g + (1-alpha)*mean（越大越慢跟）
         "harsh_gravity_alpha": 0.97,
         # 线性加速度模长阈值（m/s²），需实车标定；过低易在 moving 时刷屏
-        "harsh_lin_mag_threshold_mps2": 6.0,
+        "harsh_lin_mag_threshold_mps2": 30.0,
         "harsh_burst_samples": 12,
         "harsh_sample_gap_ms": 5,
         "harsh_cooldown_ms": 6000,
@@ -65,7 +73,7 @@ class ImuMotionService:
         # 撞击检测（与 harsh 分离）：默认不依赖 moving，可检测驻车被碰撞
         "enable_impact_event": True,
         # 撞击峰值阈值（m/s²），默认约 2.2g，需实车标定
-        "impact_lin_mag_threshold_mps2": 22.0,
+        "impact_lin_mag_threshold_mps2": 50.0,
         "impact_burst_samples": 8,
         "impact_sample_gap_ms": 2,
         "impact_cooldown_ms": 8000,
@@ -75,6 +83,15 @@ class ImuMotionService:
         "impact_rearm_quiet_mps2": 6.0,
         # 重力估计低通系数，越大跟随越慢
         "impact_gravity_alpha": 0.95,
+        # 轻微扰动：仅在 IMU stationary 时检测，阈值低于 harsh、通常低于 impact
+        "enable_minor_event": True,
+        "minor_lin_mag_threshold_mps2": 10.0,
+        "minor_burst_samples": 10,
+        "minor_sample_gap_ms": 6,
+        "minor_cooldown_ms": 10000,
+        "minor_min_publish_interval_ms": 0,
+        "minor_rearm_quiet_mps2": 2.0,
+        "minor_gravity_alpha": 0.98,
     }
 
     def __init__(self, config=None):
@@ -115,6 +132,12 @@ class ImuMotionService:
         self._impact_last_emit_ms = None
         self._impact_last_lin_mag = None
         self._impact_rearm_wait_quiet = False
+        self._minor_grav_lp = None
+        self._minor_last_pub_ms = None
+        self._minor_last_emit_ms = None
+        self._minor_last_lin_mag = None
+        self._minor_rearm_wait_quiet = False
+        self._impact_telemetry_cb = self.cfg.get("impact_telemetry_cb")
 
         subscribe("Motion/Start", self._on_start)
         subscribe("Motion/Stop", self._on_stop)
@@ -254,12 +277,12 @@ class ImuMotionService:
 
     def _run_harsh_event_cycle(self):
         if not self._normalize_bool(self.cfg.get("enable_harsh_event", False)):
-            return
+            return False
         if self._state == self.STATE_FAULT:
-            return
+            return False
         if self._normalize_bool(self.cfg.get("harsh_only_when_moving", True)):
             if self._state != self.STATE_MOVING:
-                return
+                return False
 
         burst = self._safe_int(self.cfg.get("harsh_burst_samples", 12), 12)
         if burst < 3:
@@ -280,7 +303,7 @@ class ImuMotionService:
 
         n = len(samples)
         if n < 2:
-            return
+            return False
 
         mx = sum(s[0] for s in samples) / n
         my = sum(s[1] for s in samples) / n
@@ -289,7 +312,7 @@ class ImuMotionService:
 
         if self._harsh_grav_lp is None:
             self._harsh_grav_lp = [mean[0], mean[1], mean[2]]
-            return
+            return False
 
         g0, g1, g2 = self._harsh_grav_lp[0], self._harsh_grav_lp[1], self._harsh_grav_lp[2]
 
@@ -324,19 +347,19 @@ class ImuMotionService:
             if max_mag < quiet:
                 self._harsh_rearm_wait_quiet = False
             else:
-                return
+                return False
 
         thresh = self._safe_float(
             self.cfg.get("harsh_lin_mag_threshold_mps2", 6.0), 6.0
         )
         if max_mag < thresh:
-            return
+            return False
 
         now = utime.ticks_ms()
         cd = self._safe_int(self.cfg.get("harsh_cooldown_ms", 6000), 6000)
         if self._harsh_last_pub_ms is not None and cd > 0:
             if utime.ticks_diff(now, self._harsh_last_pub_ms) < cd:
-                return
+                return False
 
         self._harsh_last_pub_ms = now
         if quiet > 0.0:
@@ -346,10 +369,11 @@ class ImuMotionService:
         )
         if self._harsh_last_emit_ms is not None and min_emit_ms > 0:
             if utime.ticks_diff(now, self._harsh_last_emit_ms) < min_emit_ms:
-                return
+                return False
         self._harsh_last_emit_ms = now
         payload = {
             "kind": "harsh_dynamics",
+            "event_level": self.EVENT_LEVEL_HARSH,
             "lin_mag_mps2": max_mag,
             "lin_est_mps2": max_lin,
             "sample_mps2": max_sample,
@@ -359,13 +383,26 @@ class ImuMotionService:
         }
         publish_async("Vehicle/HarshEvent", payload)
         publish_async("Motion/HarshEvent", payload)
+        try:
+            record_vehicle_event(
+                "harsh_dynamics",
+                {
+                    "event_level": self.EVENT_LEVEL_HARSH,
+                    "lin_mag_mps2": max_mag,
+                    "state": self._state,
+                    "ts_ms": now,
+                },
+            )
+        except Exception:
+            pass
         log_info("[Motion] harsh event |a_lin|={:.2f} m/s2".format(max_mag))
+        return True
 
     def _run_impact_event_cycle(self):
         if not self._normalize_bool(self.cfg.get("enable_impact_event", False)):
-            return
+            return False
         if self._state == self.STATE_FAULT:
-            return
+            return False
 
         burst = self._safe_int(self.cfg.get("impact_burst_samples", 8), 8)
         if burst < 3:
@@ -386,7 +423,7 @@ class ImuMotionService:
 
         n = len(samples)
         if n < 2:
-            return
+            return False
 
         mx = sum(s[0] for s in samples) / n
         my = sum(s[1] for s in samples) / n
@@ -395,7 +432,7 @@ class ImuMotionService:
 
         if self._impact_grav_lp is None:
             self._impact_grav_lp = [mean[0], mean[1], mean[2]]
-            return
+            return False
 
         g0, g1, g2 = (
             self._impact_grav_lp[0],
@@ -431,19 +468,19 @@ class ImuMotionService:
             if max_mag < quiet:
                 self._impact_rearm_wait_quiet = False
             else:
-                return
+                return False
 
         thresh = self._safe_float(
             self.cfg.get("impact_lin_mag_threshold_mps2", 22.0), 22.0
         )
         if max_mag < thresh:
-            return
+            return False
 
         now = utime.ticks_ms()
         cd = self._safe_int(self.cfg.get("impact_cooldown_ms", 8000), 8000)
         if self._impact_last_pub_ms is not None and cd > 0:
             if utime.ticks_diff(now, self._impact_last_pub_ms) < cd:
-                return
+                return False
 
         self._impact_last_pub_ms = now
         if quiet > 0.0:
@@ -453,10 +490,11 @@ class ImuMotionService:
         )
         if self._impact_last_emit_ms is not None and min_emit_ms > 0:
             if utime.ticks_diff(now, self._impact_last_emit_ms) < min_emit_ms:
-                return
+                return False
         self._impact_last_emit_ms = now
         payload = {
             "kind": "impact_collision",
+            "event_level": self.EVENT_LEVEL_IMPACT,
             "lin_mag_mps2": max_mag,
             "lin_est_mps2": max_lin,
             "sample_mps2": max_sample,
@@ -465,9 +503,158 @@ class ImuMotionService:
             "state": self._state,
             "ts_ms": now,
         }
+        cb = self._impact_telemetry_cb
+        if callable(cb):
+            try:
+                cb(payload)
+            except Exception as e:
+                log_warn("[Motion] impact_telemetry_cb failed: {}".format(e))
         publish_async("Vehicle/ImpactEvent", payload)
         publish_async("Motion/ImpactEvent", payload)
+        try:
+            record_vehicle_event(
+                "impact_collision",
+                {
+                    "event_level": self.EVENT_LEVEL_IMPACT,
+                    "lin_mag_mps2": max_mag,
+                    "state": self._state,
+                    "ts_ms": now,
+                },
+            )
+        except Exception:
+            pass
         log_warn("[Motion] impact event |a_lin|={:.2f} m/s2".format(max_mag))
+        return True
+
+    def _run_minor_event_cycle(self):
+        if not self._normalize_bool(self.cfg.get("enable_minor_event", False)):
+            return False
+        if self._state == self.STATE_FAULT:
+            return False
+        if self._state != self.STATE_STATIONARY:
+            return False
+
+        burst = self._safe_int(self.cfg.get("minor_burst_samples", 10), 10)
+        if burst < 3:
+            burst = 3
+        if burst > 32:
+            burst = 32
+        gap = self._safe_int(self.cfg.get("minor_sample_gap_ms", 6), 6)
+        if gap < 0:
+            gap = 0
+
+        samples = []
+        for i in range(burst):
+            xyz = self.imu.read_acc_xyz()
+            if isinstance(xyz, list) and len(xyz) == 3:
+                samples.append(xyz)
+            if gap > 0 and i + 1 < burst:
+                utime.sleep_ms(gap)
+
+        n = len(samples)
+        if n < 2:
+            return False
+
+        mx = sum(s[0] for s in samples) / n
+        my = sum(s[1] for s in samples) / n
+        mz = sum(s[2] for s in samples) / n
+        mean = [mx, my, mz]
+
+        if self._minor_grav_lp is None:
+            self._minor_grav_lp = [mean[0], mean[1], mean[2]]
+            return False
+
+        g0, g1, g2 = (
+            self._minor_grav_lp[0],
+            self._minor_grav_lp[1],
+            self._minor_grav_lp[2],
+        )
+        max_mag = 0.0
+        max_lin = [0.0, 0.0, 0.0]
+        max_sample = samples[0]
+        for s in samples:
+            lx = s[0] - g0
+            ly = s[1] - g1
+            lz = s[2] - g2
+            mag = math.sqrt(lx * lx + ly * ly + lz * lz)
+            if mag > max_mag:
+                max_mag = mag
+                max_lin = [lx, ly, lz]
+                max_sample = s
+
+        alpha = self._safe_float(self.cfg.get("minor_gravity_alpha", 0.98), 0.98)
+        if alpha < 0.0:
+            alpha = 0.0
+        if alpha > 0.999:
+            alpha = 0.999
+        self._minor_grav_lp[0] = alpha * g0 + (1.0 - alpha) * mean[0]
+        self._minor_grav_lp[1] = alpha * g1 + (1.0 - alpha) * mean[1]
+        self._minor_grav_lp[2] = alpha * g2 + (1.0 - alpha) * mean[2]
+
+        self._minor_last_lin_mag = max_mag
+
+        impact_cap = self._safe_float(
+            self.cfg.get("impact_lin_mag_threshold_mps2", 22.0), 22.0
+        )
+        if max_mag >= impact_cap:
+            return False
+
+        quiet = self._safe_float(self.cfg.get("minor_rearm_quiet_mps2", 2.0), 2.0)
+        if quiet > 0.0 and self._minor_rearm_wait_quiet:
+            if max_mag < quiet:
+                self._minor_rearm_wait_quiet = False
+            else:
+                return False
+
+        thresh = self._safe_float(
+            self.cfg.get("minor_lin_mag_threshold_mps2", 3.5), 3.5
+        )
+        if max_mag < thresh:
+            return False
+
+        now = utime.ticks_ms()
+        cd = self._safe_int(self.cfg.get("minor_cooldown_ms", 10000), 10000)
+        if self._minor_last_pub_ms is not None and cd > 0:
+            if utime.ticks_diff(now, self._minor_last_pub_ms) < cd:
+                return False
+
+        self._minor_last_pub_ms = now
+        if quiet > 0.0:
+            self._minor_rearm_wait_quiet = True
+        min_emit_ms = self._safe_int(
+            self.cfg.get("minor_min_publish_interval_ms", 0), 0
+        )
+        if self._minor_last_emit_ms is not None and min_emit_ms > 0:
+            if utime.ticks_diff(now, self._minor_last_emit_ms) < min_emit_ms:
+                return False
+        self._minor_last_emit_ms = now
+        payload = {
+            "kind": "minor_disturbance",
+            "event_level": self.EVENT_LEVEL_MINOR,
+            "lin_mag_mps2": max_mag,
+            "lin_est_mps2": max_lin,
+            "sample_mps2": max_sample,
+            "grav_est_mps2": [g0, g1, g2],
+            "mean_mps2": mean,
+            "state": self._state,
+            "ts_ms": now,
+        }
+        publish_async("Vehicle/MinorEvent", payload)
+        publish_async("Motion/MinorEvent", payload)
+        try:
+            record_vehicle_event(
+                "minor_disturbance",
+                {
+                    "event_level": self.EVENT_LEVEL_MINOR,
+                    "lin_mag_mps2": max_mag,
+                    "state": self._state,
+                    "ts_ms": now,
+                },
+            )
+        except Exception:
+            pass
+        log_info("[Motion] minor event |a_lin|={:.2f} m/s2".format(max_mag))
+        return True
 
     def _poll_status_if_due(self, force=False):
         if self.imu is None:
@@ -595,6 +782,11 @@ class ImuMotionService:
             self._impact_last_emit_ms = None
             self._impact_last_lin_mag = None
             self._impact_rearm_wait_quiet = False
+            self._minor_grav_lp = None
+            self._minor_last_pub_ms = None
+            self._minor_last_emit_ms = None
+            self._minor_last_lin_mag = None
+            self._minor_rearm_wait_quiet = False
             self._set_state(self.STATE_UNKNOWN, "service_stopped")
         return True
 
@@ -622,8 +814,10 @@ class ImuMotionService:
         try:
             self._poll_status_if_due(force=(not self._interrupt_ok))
             self._apply_state_logic()
-            self._run_harsh_event_cycle()
-            self._run_impact_event_cycle()
+            # 分级互斥：同一周期内只发布最高一级（撞击 > 剧烈 > 轻微）
+            if not self._run_impact_event_cycle():
+                if not self._run_harsh_event_cycle():
+                    self._run_minor_event_cycle()
         except Exception as e:
             self._last_error = "run_cycle_exception:{}".format(e)
             self._running = False
@@ -648,6 +842,10 @@ class ImuMotionService:
             "impact_last_pub_ms": self._impact_last_pub_ms,
             "impact_last_emit_ms": self._impact_last_emit_ms,
             "impact_rearm_wait_quiet": bool(self._impact_rearm_wait_quiet),
+            "minor_last_lin_mag": self._minor_last_lin_mag,
+            "minor_last_pub_ms": self._minor_last_pub_ms,
+            "minor_last_emit_ms": self._minor_last_emit_ms,
+            "minor_rearm_wait_quiet": bool(self._minor_rearm_wait_quiet),
             "config": {
                 "i2cN": self.cfg.get("i2cN"),
                 "group": self.cfg.get("group"),
@@ -691,6 +889,18 @@ class ImuMotionService:
                 ),
                 "impact_rearm_quiet_mps2": self.cfg.get("impact_rearm_quiet_mps2"),
                 "impact_gravity_alpha": self.cfg.get("impact_gravity_alpha"),
+                "enable_minor_event": self.cfg.get("enable_minor_event"),
+                "minor_lin_mag_threshold_mps2": self.cfg.get(
+                    "minor_lin_mag_threshold_mps2"
+                ),
+                "minor_burst_samples": self.cfg.get("minor_burst_samples"),
+                "minor_sample_gap_ms": self.cfg.get("minor_sample_gap_ms"),
+                "minor_cooldown_ms": self.cfg.get("minor_cooldown_ms"),
+                "minor_min_publish_interval_ms": self.cfg.get(
+                    "minor_min_publish_interval_ms"
+                ),
+                "minor_rearm_quiet_mps2": self.cfg.get("minor_rearm_quiet_mps2"),
+                "minor_gravity_alpha": self.cfg.get("minor_gravity_alpha"),
             },
         }
 

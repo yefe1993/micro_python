@@ -84,7 +84,7 @@ def main():
     bat_app = BatteryApp(mqtt_client)
 
     hb_app = HeartbeatApp(mqtt_client)
-    vehicle_motion_app = VehicleMotionApp()
+    vehicle_motion_app = VehicleMotionApp(mqtt_client)
 
     wd = TripleWatchdog()
     wd.start_hw_wdt()

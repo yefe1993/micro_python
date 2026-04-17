@@ -1,5 +1,5 @@
 """
-实车 / 实机测试：车辆状态机（driving / stopped / parked）+ IMU 剧烈事件。
+实车 / 实机测试：车辆状态机（driving / stopped / parked）+ IMU 分级事件（撞击 / 剧烈 / 轻微）。
 
 依赖与 main 一致：usr.service.* 在设备 PYTHONPATH 上。
 
@@ -12,7 +12,11 @@
 说明：
 - VehicleStateMachineService 使用较短门槛便于观察 parked（可调 TEST_STOP_TO_PARKED_MS）。
 - ImuMotionService 开启健康轮询，便于无中断线时仍能收到 motion/stationary。
-- 剧烈事件仅在 IMU 为 moving 时采样；实车可晃设备或短距离加速/制动触发。
+- 同一 run_cycle 内事件分级互斥：撞击 > 剧烈 > 轻微；日志只订 Vehicle/* 各一条。
+- 剧烈：IMU 为 moving 时采样——晃设备或短距离加减速。
+- 撞击：任意 IMU 状态均可——静止时用力拍/敲设备更易触发。
+- 轻微：仅 IMU stationary——设备放稳后轻敲/关门级振动；需低于撞击阈值。
+- 观察 Vehicle/MotionChanged 可确认 IMU moving/stationary，便于对症制造激励。
 - moving_confirm_ms：any_motion 后需持续该时长才发布 moving；实车可对比 300 / 500 / 800 ms。
 """
 
@@ -46,6 +50,8 @@ TEST_MOVING_CONFIRM_EVENTS = 1
 EVENT_LOG_THROTTLE_MS = 1200
 _last_harsh_log_ms = 0
 _last_impact_log_ms = 0
+_last_minor_log_ms = 0
+_last_motion_changed_log_ms = 0
 
 
 def _on_vehicle_state_changed(topic, msg):
@@ -74,7 +80,9 @@ def _on_harsh_event(topic, msg):
     except Exception:
         mag_s = str(mag)
     log_info(
-        "[VEH_HARSH_TEST] HarshEvent |a_lin|={} m/s2".format(mag_s)
+        "[VEH_HARSH_TEST] HarshEvent level={} |a_lin|={} m/s2".format(
+            msg.get("event_level"), mag_s
+        )
     )
 
 
@@ -92,8 +100,46 @@ def _on_impact_event(topic, msg):
     except Exception:
         mag_s = str(mag)
     log_warn(
-        "[VEH_HARSH_TEST] ImpactEvent |a_lin|={} m/s2 state={}".format(
-            mag_s, msg.get("state")
+        "[VEH_HARSH_TEST] ImpactEvent level={} |a_lin|={} m/s2 imu_state={}".format(
+            msg.get("event_level"), mag_s, msg.get("state")
+        )
+    )
+
+
+def _on_minor_event(topic, msg):
+    global _last_minor_log_ms
+    if not isinstance(msg, dict):
+        return
+    now = utime.ticks_ms()
+    if utime.ticks_diff(now, _last_minor_log_ms) < EVENT_LOG_THROTTLE_MS:
+        return
+    _last_minor_log_ms = now
+    mag = msg.get("lin_mag_mps2")
+    try:
+        mag_s = "{:.2f}".format(float(mag))
+    except Exception:
+        mag_s = str(mag)
+    log_info(
+        "[VEH_HARSH_TEST] MinorEvent level={} |a_lin|={} m/s2 imu_state={}".format(
+            msg.get("event_level"), mag_s, msg.get("state")
+        )
+    )
+
+
+def _on_motion_changed(topic, msg):
+    """IMU 运动状态变化（moving / stationary / …），便于选择触发轻微 vs 剧烈。"""
+    global _last_motion_changed_log_ms
+    if not isinstance(msg, dict):
+        return
+    now = utime.ticks_ms()
+    if utime.ticks_diff(now, _last_motion_changed_log_ms) < EVENT_LOG_THROTTLE_MS:
+        return
+    _last_motion_changed_log_ms = now
+    log_info(
+        "[VEH_HARSH_TEST] Vehicle/MotionChanged {} -> {} ({})".format(
+            msg.get("old_state"),
+            msg.get("new_state"),
+            msg.get("reason"),
         )
     )
 
@@ -113,15 +159,36 @@ def run_test(
         "ok": True,
         "vehicle_final": None,
         "motion_final": None,
+        # 总线实际发布次数（串口日志仍受 EVENT_LOG_THROTTLE_MS 节流）
+        "event_counts": {
+            "harsh": 0,
+            "impact": 0,
+            "minor": 0,
+        },
         "errors": [],
     }
+
+    def _bump_harsh(t, m):
+        out["event_counts"]["harsh"] += 1
+        _on_harsh_event(t, m)
+
+    def _bump_impact(t, m):
+        out["event_counts"]["impact"] += 1
+        _on_impact_event(t, m)
+
+    def _bump_minor(t, m):
+        out["event_counts"]["minor"] += 1
+        _on_minor_event(t, m)
+
     vsm = None
     imu = None
     try:
         subscribe("VehicleState/Changed", _on_vehicle_state_changed)
-        # 与 ImuMotionService 一致，只订 Vehicle 侧，避免与 Motion/HarshEvent 重复打印
-        subscribe("Vehicle/HarshEvent", _on_harsh_event)
-        subscribe("Vehicle/ImpactEvent", _on_impact_event)
+        subscribe("Vehicle/MotionChanged", _on_motion_changed)
+        # 三类动力学事件只订 Vehicle/*，与 ImuMotionService 发布侧一致
+        subscribe("Vehicle/HarshEvent", _bump_harsh)
+        subscribe("Vehicle/ImpactEvent", _bump_impact)
+        subscribe("Vehicle/MinorEvent", _bump_minor)
 
         vsm = VehicleStateMachineService(
             config={
@@ -141,21 +208,28 @@ def run_test(
                 "health_check_interval_ms": 200,
                 "degraded_poll_interval_ms": 200,
                 "moving_confirm_ms": int(moving_confirm_ms),
+                "stationary_confirm_ms": 800,
                 "enable_harsh_event": True,
                 "harsh_only_when_moving": True,
-                "harsh_lin_mag_threshold_mps2": 30.0,
-                # 稳定模式：降低采样负载并拉长冷却，避免事件风暴
-                "harsh_burst_samples": 6,
-                "harsh_sample_gap_ms": 6,
-                "harsh_cooldown_ms": 12000,
-                # 上一轮触发后，需有一轮 burst 峰值低于该值才允许再报（抑制持续微振刷屏）
-                "harsh_rearm_quiet_mps2": 8.0,
+                # 略低于默认 6，便于实机晃出剧烈；仍应低于撞击阈值
+                "harsh_lin_mag_threshold_mps2": 5.5,
+                "harsh_burst_samples": 8,
+                "harsh_sample_gap_ms": 5,
+                "harsh_cooldown_ms": 5000,
+                "harsh_rearm_quiet_mps2": 3.5,
                 "enable_impact_event": True,
-                "impact_lin_mag_threshold_mps2": 50.0,
-                "impact_burst_samples": 5,
-                "impact_sample_gap_ms": 4,
-                "impact_cooldown_ms": 15000,
-                "impact_rearm_quiet_mps2": 12.0,
+                # 实机重敲可触发；须高于剧烈阈值，避免与剧烈抢判时逻辑混乱
+                "impact_lin_mag_threshold_mps2": 18.0,
+                "impact_burst_samples": 8,
+                "impact_sample_gap_ms": 3,
+                "impact_cooldown_ms": 8000,
+                "impact_rearm_quiet_mps2": 8.0,
+                "enable_minor_event": True,
+                "minor_lin_mag_threshold_mps2": 2.8,
+                "minor_burst_samples": 10,
+                "minor_sample_gap_ms": 5,
+                "minor_cooldown_ms": 6000,
+                "minor_rearm_quiet_mps2": 1.5,
             }
         )
 
@@ -185,8 +259,10 @@ def run_test(
         out["vehicle_final"] = vsm.get_snapshot().get("state")
         out["motion_final"] = imu.get_snapshot().get("state")
         log_info(
-            "[VEH_HARSH_TEST] done vehicle={} motion={}".format(
-                out["vehicle_final"], out["motion_final"]
+            "[VEH_HARSH_TEST] done vehicle={} motion={} event_counts={}".format(
+                out["vehicle_final"],
+                out["motion_final"],
+                out["event_counts"],
             )
         )
         return out
