@@ -49,6 +49,7 @@ class PositioningApp:
         
         subscribe("Positioning/Trigger", self._on_trigger)
         subscribe("Positioning/LocOnce", self._on_loc_once)
+        subscribe("GNSS/StartupMode", self._on_gnss_startup_mode)
 
         
         self.state = "IDLE"  
@@ -76,6 +77,16 @@ class PositioningApp:
         self._find_car_active = False
         self._find_car_last_report_ts = 0
         self._find_car_last_keep_gnss_ts = 0
+
+        self._last_gnss_startup = "UNKNOWN"
+        # 周期定位：0=仍处 HOT 时间窗；1=HOT 窗已结束，同次上星延长为 WARM 等效秒数
+        self._periodic_gnss_retry_phase = 0
+
+    def _on_gnss_startup_mode(self, topic, msg):
+        try:
+            self._last_gnss_startup = str(msg).strip().upper()
+        except Exception:
+            self._last_gnss_startup = "UNKNOWN"
 
     @staticmethod
     def _cell_d_fields(data):
@@ -525,6 +536,7 @@ class PositioningApp:
                 self.state = "WAITING_FIX"
                 self.fix_start_time = now
                 self._fix_attempt_start = now
+                self._periodic_gnss_retry_phase = 0
 
         elif self.state == "WAITING_FIX":
             eff_timeout = (
@@ -568,6 +580,7 @@ class PositioningApp:
                     self.state = "IDLE"
                     self._once = None
                 else:
+                    self._periodic_gnss_retry_phase = 0
                     self._report_location(data)
 
                     self.fail_count = 0  
@@ -586,12 +599,37 @@ class PositioningApp:
             else:
                 
                 if now - self.fix_start_time >= eff_timeout:
+                    # HOT 6s 内未出点：不关星、不重发 PCAS10（温启动会按手册清星历，反而可能更慢）；
+                    # 仅在同一次上星会话中把等待延长到与 profile 中 WARM 相同的秒数。
+                    _warm_budget_s = 35
+                    will_extend_hot_session = (
+                        not self._once
+                        and self._periodic_gnss_retry_phase == 0
+                        and self._last_gnss_startup == "HOT"
+                    )
                     if self.ttff_diag_enabled and self._fix_attempt_start > 0:
-                        log_warn(
-                            "[Pos][TTFF] timeout {}s (fail_count={})".format(
-                                now - self._fix_attempt_start, self.fail_count
+                        if not will_extend_hot_session:
+                            log_warn(
+                                "[Pos][TTFF] timeout {}s (fail_count={})".format(
+                                    now - self._fix_attempt_start, self.fail_count
+                                )
+                            )
+                    if will_extend_hot_session:
+                        self._periodic_gnss_retry_phase = 1
+                        log_info(
+                            "[Pos] HOT {}s window done, keep GNSS on {}s more (same session)".format(
+                                eff_timeout, _warm_budget_s
                             )
                         )
+                        try:
+                            publish_sync(
+                                "Positioning/SetFixTimeout", int(_warm_budget_s)
+                            )
+                        except Exception:
+                            self.fix_timeout = int(_warm_budget_s)
+                        self.fix_start_time = utime.time()
+                        return
+
                     log_warn("[Pos] GNSS Fix timeout. Switching to LBS...")
                     
                     try:
@@ -610,6 +648,7 @@ class PositioningApp:
                         pass
                     self._gnss_attempt_open_ts = None
                     self._gnss_attempt_method = None
+                    self._periodic_gnss_retry_phase = 0
                     
                     publish_sync("gnssEnable", False)
 

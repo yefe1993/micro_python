@@ -70,12 +70,41 @@ class GNSS:
 
         self._sat_stats_ttl_s = 120
 
+        # 多星座：$PCAS04,mode（中科协议）。
+        # 默认 7=GPS+北斗+GLONASS：兼顾海外（GPS/GLONASS 几何与可用性）与国内测试（北斗），
+        # 具体以模块硬件/固件是否支持为准；不支持时模块通常会忽略不存在的系统。
+        # 若需纯海外双模可改为 5=GPS+GLONASS；纯国内可改为 3=GPS+北斗。
+        self._pcas04_mode = 7
+        # PCAS15：在 PCAS04 之后打开 SBAS（含 EGNOS/WAAS 等）与 QZSS（中科协议 V4.2 示例）。
+        # 伽利略（Galileo）不在 PCAS04 的 1~7 枚举里；7N76 若需显式开关以该型号《编程指南》为准，可用串口看是否出现 $GAGSV/$GAGGA。
+        self._enable_pcas15_sbas_qzss = True
+        # 下一次 start() 时强制覆盖热温冷策略（一次性，由 PositioningApp 等在 HOT 超时后改 WARM）
+        self._startup_mode_override = None
+
         try:
             _event_subscribe("System/TimeSync", self._on_time_sync)
         except Exception:
             pass
         try:
             _event_subscribe("GNSS/AidEpo", self._on_aid_epo)
+        except Exception:
+            pass
+        try:
+            _event_subscribe("GNSS/SetConstellation", self._on_set_constellation)
+        except Exception:
+            pass
+        try:
+            _event_subscribe("GNSS/SetStartupOverride", self._on_set_startup_override)
+        except Exception:
+            pass
+
+    def _on_set_startup_override(self, topic, msg):
+        try:
+            if msg is None:
+                return
+            s = str(msg).strip().upper()
+            if s in ("HOT", "WARM", "COLD"):
+                self._startup_mode_override = s
         except Exception:
             pass
 
@@ -248,6 +277,40 @@ class GNSS:
         )
         return True
 
+    def _on_set_constellation(self, topic, msg):
+        """
+        设置下次 GNSS 启动时下发的 PCAS04 工作模式（1~7）。
+        msg: int 或 {"mode": int}；生效时机为下一次 gnss 线程 start（已运行则仅更新变量）。
+        """
+        m = None
+        if isinstance(msg, int):
+            m = msg
+        elif isinstance(msg, dict):
+            try:
+                m = int(msg.get("mode"))
+            except Exception:
+                m = None
+        if m is None or m < 1 or m > 7:
+            return False
+        self._pcas04_mode = int(m)
+        self._log.info("GNSS constellation mode set to PCAS04 mode={}".format(self._pcas04_mode))
+        return True
+
+    def _apply_pcas15_sbas_qzss(self):
+        """打开 SBAS 与 QZSS（与 PCAS04 互补；校验由 nmea() 计算）。"""
+        if not getattr(self, "_enable_pcas15_sbas_qzss", False):
+            return
+        for body, tag in (
+            ("PCAS15,4,FFFF", "SBAS"),
+            ("PCAS15,5,1F", "QZSS"),
+        ):
+            try:
+                self.dev.write(self.dev.nmea(body))
+                self._log.info("PCAS15 {}: {}".format(tag, body))
+                utime.sleep_ms(120)
+            except Exception as e:
+                self._log.warn("PCAS15 {} failed: {}".format(tag, e))
+
     def _on_aid_epo(self, topic, msg):
         """
         记录外部下发的可用 EPO/星历数据（字符串或 {"cmd": "..."}）。
@@ -409,13 +472,21 @@ class GNSS:
                     and quality_ok
                     and context_ok
                 )
-                hot_candidate = has_last_fix and age_s is not None and age_s <= 6 * 3600
                 if strict_hot_ok:
                     desired = "HOT"
-                elif hot_candidate:
-                    desired = "HOT_CANDIDATE"
             except Exception:
                 pass
+
+        override = self._startup_mode_override
+        if override:
+            try:
+                ou = str(override).strip().upper()
+                if ou in ("HOT", "WARM", "COLD"):
+                    desired = ou
+                    self._log.info("Startup mode override -> {}".format(desired))
+            except Exception:
+                pass
+            self._startup_mode_override = None
 
         self._aid_state["rtc_valid"] = bool(rtc_valid)
         self._aid_state["has_last_fix"] = bool(has_last_fix)
@@ -548,7 +619,9 @@ class GNSS:
 
     def parse(self, raw):
         """
-        解析 NMEA GNRMC 语句
+        解析 NMEA 语句并产出定位结果。
+        优先使用 RMC(A)；若 RMC 无效但 GGA 指示已定位，则使用 GGA 兜底，
+        以降低“有星但 RMC 短暂无效”导致的超时降级概率。
         :param raw: 原始串口数据
         :return: 解析后的定位数组 或 None
                  [lat, lng, speed, sat_used, snr_avg, hdop]
@@ -590,39 +663,88 @@ class GNSS:
             if (hdop <= 0 or hdop >= 99) and self._hdop_cache > 0:
                 hdop = self._hdop_cache
 
+        def _to_deg(raw_v, hemi, is_lat):
+            x = float(raw_v)
+            deg = int(x / 100)
+            mins = x - deg * 100
+            val = deg + mins / 60.0
+            if hemi in ("S", "W"):
+                val = -val
+            return round(val, 5)
+
         rmc_prefixes = ("$GNRMC", "$GPRMC", "$GLRMC", "$BDRMC", "$GARMC")
+        gga_prefixes = ("$GNGGA", "$GPGGA", "$BDGGA", "$GLGGA", "$GAGGA")
+
+        rmc_status = None
+        rmc_seen = False
+        gga_fix_flag = 0
+        gga_num_sv = 0
+        gga_lat = None
+        gga_lng = None
+        gga_found = False
+
         for line in self._split_nmea_lines(raw):
-            if not line or not self._starts_with_any(line, rmc_prefixes):
+            if not line:
                 continue
 
-            parts = line.split(",")
-            if len(parts) < 12:
-                continue
+            if self._starts_with_any(line, rmc_prefixes):
+                parts = line.split(",")
+                if len(parts) < 12:
+                    continue
+                rmc_seen = True
+                rmc_status = parts[2]
+                if parts[2] != "A":
+                    continue
+                try:
+                    lat = _to_deg(parts[3], parts[4], True)
+                    lng = _to_deg(parts[5], parts[6], False)
+                    speed = float(parts[7]) * 1.852 if parts[7] else 0.0
+                    speed = round(speed, 2)
+                    return [lat, lng, speed, sat_used, snr_avg, hdop]
+                except Exception:
+                    continue
 
-            if parts[2] != "A":
-                continue
+            if self._starts_with_any(line, gga_prefixes):
+                parts = line.split(",")
+                if len(parts) < 10:
+                    continue
+                try:
+                    fs = int(parts[6]) if parts[6] else 0
+                except Exception:
+                    fs = 0
+                try:
+                    nsv = int(parts[7]) if parts[7] else 0
+                except Exception:
+                    nsv = 0
+                gga_fix_flag = fs
+                gga_num_sv = nsv
+                if fs <= 0:
+                    continue
+                try:
+                    gga_lat = _to_deg(parts[2], parts[3], True)
+                    gga_lng = _to_deg(parts[4], parts[5], False)
+                    gga_found = True
+                except Exception:
+                    gga_found = False
 
-            try:
-                lat_raw = float(parts[3])
-                lng_raw = float(parts[5])
+        # RMC 无效时的兜底条件：GGA 已定位 + 卫星数量/HDOP 达到基本可用门槛。
+        if gga_found:
+            sv_ok = max(int(sat_used or 0), int(gga_num_sv or 0)) >= 4
+            hdop_ok = isinstance(hdop, (int, float)) and hdop > 0 and hdop <= 3.0
+            if sv_ok and hdop_ok:
+                self._log.warn(
+                    "RMC invalid (status={}), fallback to GGA fix (fs={}, nsv={}, hdop={})".format(
+                        rmc_status, gga_fix_flag, gga_num_sv, hdop
+                    )
+                )
+                return [gga_lat, gga_lng, 0.0, sat_used, snr_avg, hdop]
 
-                lat = int(lat_raw / 100) + (lat_raw % 100) / 60
-                lng = int(lng_raw / 100) + (lng_raw % 100) / 60
-
-                if parts[4] == "S":
-                    lat = -lat
-                if parts[6] == "W":
-                    lng = -lng
-
-                lat = round(lat, 5)
-                lng = round(lng, 5)
-
-                speed = float(parts[7]) * 1.852 if parts[7] else 0.0
-                speed = round(speed, 2)
-
-                return [lat, lng, speed, sat_used, snr_avg, hdop]
-            except ValueError:
-                continue
+        if rmc_seen and rmc_status != "A":
+            self._log.warn(
+                "RMC not valid (status={}), sat_used={}, snr_avg={}, hdop={}, gga_fs={}, gga_nsv={}".format(
+                    rmc_status, sat_used, snr_avg, hdop, gga_fix_flag, gga_num_sv
+                )
+            )
 
         return None
 
@@ -661,23 +783,47 @@ class GNSS:
             self.dev.wake()
             utime.sleep(1)
 
+            try:
+                m = int(self._pcas04_mode)
+            except Exception:
+                m = 7
+            if m < 1 or m > 7:
+                m = 7
+            try:
+                self.dev.write(self.dev.nmea("PCAS04,{}".format(m)))
+                self._log.info(
+                    "Multi-constellation PCAS04,{} (1=GPS 2=BDS 3=GPS+BDS 4=GLN 5=GPS+GLN 6=BDS+GLN 7=GPS+BDS+GLN)".format(
+                        m
+                    )
+                )
+                utime.sleep_ms(200)
+            except Exception as e:
+                self._log.warn("PCAS04 constellation set failed: {}".format(e))
+
+            self._apply_pcas15_sbas_qzss()
+
+            # 热/温/冷启动：CASIC 手册 $PCAS10,rs（接收机重启）
+            # rs: 0=Hot 1=Warm 2=Cold 3=Factory（勿用 3 除非恢复出厂）
             desired = (self._aid_state.get("desired_mode") or "UNKNOWN").upper()
-            pcas06 = None
+            pcas10_rs = None
             if desired == "HOT":
-                pcas06 = "PCAS06,1"
-            elif desired == "HOT_CANDIDATE":
-                pcas06 = "PCAS06,2"
+                pcas10_rs = 0
             elif desired == "WARM":
-                pcas06 = "PCAS06,2"
+                pcas10_rs = 1
             elif desired == "COLD":
-                pcas06 = "PCAS06,3"
-            if pcas06:
+                pcas10_rs = 2
+            if pcas10_rs is not None:
                 try:
-                    self.dev.write(self.dev.nmea(pcas06))
-                    self._log.info("Sent startup mode: {} ({})".format(desired, pcas06))
+                    body = "PCAS10,{}".format(pcas10_rs)
+                    self.dev.write(self.dev.nmea(body))
+                    self._log.info(
+                        "Sent receiver restart: {} ($PCAS10,{} 0=Hot 1=Warm 2=Cold)".format(
+                            desired, pcas10_rs
+                        )
+                    )
                     utime.sleep_ms(200)
                 except Exception as e:
-                    self._log.warn("Send {} failed: {}".format(pcas06, e))
+                    self._log.warn("Send {} failed: {}".format(body, e))
 
             try:
                 cfg = self.dev.query_config()
