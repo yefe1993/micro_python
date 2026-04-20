@@ -21,8 +21,8 @@ class VehicleStateMachineService:
     DEFAULT_CONFIG = {
         # moving 事件连续达到阈值后进入 driving
         "moving_confirm_events": 2,
-        # stationary 事件连续达到阈值后进入 parked
-        "stationary_confirm_events": 2,
+        # stationary 事件连续达到阈值后进入 stopped/parked 路径（与长 stationary_confirm_ms 配合时建议 1）
+        "stationary_confirm_events": 1,
         # 状态最小驻留时间，避免抖动频繁切换（毫秒）
         "min_state_hold_ms": 1500,
         # stopped -> parked 的最短持续时长（毫秒），用于规避红绿灯临停误判。
@@ -128,7 +128,7 @@ class VehicleStateMachineService:
                 self._stationary_since_ms = now
             self._stationary_streak += 1
             self._moving_streak = 0
-            need = self._safe_int(self.cfg.get("stationary_confirm_events", 2), 2)
+            need = self._safe_int(self.cfg.get("stationary_confirm_events", 1), 1)
             if self._stationary_streak >= max(1, need):
                 stop_to_parked_delay_ms = self._safe_int(
                     self.cfg.get("stop_to_parked_delay_ms", 180000), 180000
