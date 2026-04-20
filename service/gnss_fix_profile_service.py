@@ -20,14 +20,12 @@ _PROFILES = {
     "normal": {
         "HOT": (6, 5),
         "WARM": (35, 5),
-        "HOT_CANDIDATE": (35, 5),
         "COLD": (45, 5),
         "UNKNOWN": (45, 5),
     },
     "power_saving": {
         "HOT": (6, 5),
         "WARM": (35, 5),
-        "HOT_CANDIDATE": (35, 5),
         "COLD": (45, 5),
         "UNKNOWN": (45, 5),
     },

@@ -57,32 +57,11 @@ class ATGM336H(UartDevice):
 
     def get_boot_mode(self):
         """
-        判断启动模式 (Hot/Warm/Cold)
-        通过发送 $PCAS10,2*1E 查询系统配置
-        返回: 'COLD', 'WARM', 'HOT', 或 'UNKNOWN'
-        注意：此方法需在 wake() 后调用，且会阻塞等待响应
+        兼容占位：CASIC 手册中 $PCAS10,rs 为「接收机重启」（0 热 / 1 温 / 2 冷 / 3 出厂），
+        并非查询当前启动模式。旧实现发送 $PCAS10,2 会触发冷启动，已移除。
+        若需查询内部状态请以对应型号《编程指南》中的查询指令为准。
+        返回: 恒为 'UNKNOWN'（当前工程未调用此方法）。
         """
-        cmd = "$PCAS10,2*1E\r\n"
-        self.write(cmd)
-
-        start_t = utime.ticks_ms()
-        while utime.ticks_diff(utime.ticks_ms(), start_t) < 500:
-            raw = self.read()
-            if raw and "$PCAS10,2" in raw:
-                try:
-                    parts = raw.split(",")
-                    if len(parts) > 2:
-                        mode_val = parts[2]
-                        if mode_val == "0":
-                            return "COLD"
-                        if mode_val == "1":
-                            return "WARM"
-                        if mode_val == "2":
-                            return "HOT"
-                except:
-                    pass
-            utime.sleep_ms(50)
-
         return "UNKNOWN"
 
     def query_config(self):
