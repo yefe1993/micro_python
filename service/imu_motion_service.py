@@ -42,7 +42,7 @@ class ImuMotionService:
         "no_threshold": 0x10,
         "no_duration": 0x05,
         "debounce_ms": 300,
-        "stationary_confirm_ms": 1200,
+        "stationary_confirm_ms": 30000,
         "moving_confirm_ms": 200,
         # 中断正常时是否执行健康检查轮询。
         # 关闭后为“纯中断优先”模式，功耗更低。
@@ -240,7 +240,7 @@ class ImuMotionService:
             self.cfg.get("moving_confirm_ms", 200), 200
         )
         stationary_confirm_ms = self._safe_int(
-            self.cfg.get("stationary_confirm_ms", 1200), 1200
+            self.cfg.get("stationary_confirm_ms", 30000), 30000
         )
 
         if self._pending_any_motion:
