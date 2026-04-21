@@ -622,6 +622,7 @@ class GNSS:
         解析 NMEA 语句并产出定位结果。
         优先使用 RMC(A)；若 RMC 无效但 GGA 指示已定位，则使用 GGA 兜底，
         以降低“有星但 RMC 短暂无效”导致的超时降级概率。
+        GGA 单行到达时须从第 8 字段读 HDOP（_extract_sat_stats 仅扫 GSA/GSV，否则 HDOP 恒为无效）。
         :param raw: 原始串口数据
         :return: 解析后的定位数组 或 None
                  [lat, lng, speed, sat_used, snr_avg, hdop]
@@ -682,6 +683,7 @@ class GNSS:
         gga_lat = None
         gga_lng = None
         gga_found = False
+        gga_hdop = None
 
         for line in self._split_nmea_lines(raw):
             if not line:
@@ -718,6 +720,15 @@ class GNSS:
                     nsv = 0
                 gga_fix_flag = fs
                 gga_num_sv = nsv
+                if len(parts) > 8:
+                    try:
+                        gh = (parts[8] or "").strip()
+                        if gh:
+                            fv = float(gh)
+                            if 0 < fv < 99:
+                                gga_hdop = round(fv, 1)
+                    except Exception:
+                        pass
                 if fs <= 0:
                     continue
                 try:
@@ -727,20 +738,35 @@ class GNSS:
                 except Exception:
                     gga_found = False
 
-        # RMC 无效时的兜底条件：GGA 已定位 + 卫星数量/HDOP 达到基本可用门槛。
+        # RMC 无效时的兜底：GGA 已有效定位。单行 parse 时 HDOP 常不在 GSA/GSV 里（默认 99.9），须读 GGA 第 8 字段。
         if gga_found:
-            sv_ok = max(int(sat_used or 0), int(gga_num_sv or 0)) >= 4
-            hdop_ok = isinstance(hdop, (int, float)) and hdop > 0 and hdop <= 3.0
+            sv = max(int(sat_used or 0), int(gga_num_sv or 0))
+            sv_ok = sv >= 3
+            eff_hdop = None
+            if gga_hdop is not None:
+                eff_hdop = float(gga_hdop)
+            elif isinstance(hdop, (int, float)) and 0 < float(hdop) < 99:
+                eff_hdop = float(hdop)
+            if eff_hdop is not None:
+                hdop_ok = eff_hdop <= 5.0
+            else:
+                hdop_ok = (gga_fix_flag >= 2) or (sv >= 4)
             if sv_ok and hdop_ok:
-                self._log.warn(
+                if eff_hdop is not None:
+                    out_hdop = eff_hdop
+                elif isinstance(hdop, (int, float)) and 0 < float(hdop) < 99:
+                    out_hdop = float(hdop)
+                else:
+                    out_hdop = 0.0
+                self._log.info(
                     "RMC invalid (status={}), fallback to GGA fix (fs={}, nsv={}, hdop={})".format(
-                        rmc_status, gga_fix_flag, gga_num_sv, hdop
+                        rmc_status, gga_fix_flag, gga_num_sv, out_hdop
                     )
                 )
-                return [gga_lat, gga_lng, 0.0, sat_used, snr_avg, hdop]
+                return [gga_lat, gga_lng, 0.0, sat_used, snr_avg, out_hdop]
 
         if rmc_seen and rmc_status != "A":
-            self._log.warn(
+            self._log.info(
                 "RMC not valid (status={}), sat_used={}, snr_avg={}, hdop={}, gga_fs={}, gga_nsv={}".format(
                     rmc_status, sat_used, snr_avg, hdop, gga_fix_flag, gga_num_sv
                 )
