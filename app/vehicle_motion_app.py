@@ -19,7 +19,23 @@ class VehicleMotionApp:
     def __init__(self, mqtt_client=None):
         self.mqtt = mqtt_client
         self.motion_service = ImuMotionService(
-            config={"impact_telemetry_cb": self._on_impact_telemetry}
+            config={
+                "impact_telemetry_cb": self._on_impact_telemetry,
+                # Tune event gating so >50 m/s2 spikes are more likely
+                # to surface as impact instead of being masked by cooldown/rearm.
+                "harsh_lin_mag_threshold_mps2": 30.0,
+                "harsh_burst_samples": 10,
+                "harsh_sample_gap_ms": 4,
+                "harsh_gravity_alpha": 0.96,
+                "harsh_cooldown_ms": 4000,
+                "harsh_rearm_quiet_mps2": 2.0,
+                "impact_lin_mag_threshold_mps2": 48.0,
+                "impact_burst_samples": 10,
+                "impact_sample_gap_ms": 3,
+                "impact_gravity_alpha": 0.96,
+                "impact_cooldown_ms": 2500,
+                "impact_rearm_quiet_mps2": 2.5,
+            }
         )
         self.vehicle_state_service = VehicleStateMachineService()
         self._motion_enabled_by_mode = None
