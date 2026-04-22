@@ -18,16 +18,16 @@ def _bucket(mode_str):
 
 _PROFILES = {
     "normal": {
-        "HOT": (6, 5),
-        "WARM": (35, 5),
-        "COLD": (45, 5),
-        "UNKNOWN": (45, 5),
+        "HOT": (15, 5),
+        "WARM": (45, 5),
+        "COLD": (60, 5),
+        "UNKNOWN": (60, 5),
     },
     "power_saving": {
-        "HOT": (6, 5),
-        "WARM": (35, 5),
-        "COLD": (45, 5),
-        "UNKNOWN": (45, 5),
+        "HOT": (15, 5),
+        "WARM": (45, 5),
+        "COLD": (60, 5),
+        "UNKNOWN": (60, 5),
     },
 }
 

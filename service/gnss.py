@@ -766,11 +766,12 @@ class GNSS:
                 return [gga_lat, gga_lng, 0.0, sat_used, snr_avg, out_hdop]
 
         if rmc_seen and rmc_status != "A":
-            self._log.info(
-                "RMC not valid (status={}), sat_used={}, snr_avg={}, hdop={}, gga_fs={}, gga_nsv={}".format(
-                    rmc_status, sat_used, snr_avg, hdop, gga_fix_flag, gga_num_sv
-                )
-            )
+            # self._log.info(
+            #     "RMC not valid (status={}), sat_used={}, snr_avg={}, hdop={}, gga_fs={}, gga_nsv={}".format(
+            #         rmc_status, sat_used, snr_avg, hdop, gga_fix_flag, gga_num_sv
+            #     )
+            # )
+            pass
 
         return None
 

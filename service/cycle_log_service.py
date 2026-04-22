@@ -25,7 +25,7 @@ try:
 except Exception:
     _machine = None
 
-from service.device_info import get_device_id
+from usr.service.device_info import get_device_id
 from usr.utils.logger import log_info, log_warn, log_error
 from usr.utils.timeutil import rtc_unix_ts_int
 from usr.utils.cbor_min import dumps as cbor_dumps, loads as cbor_loads

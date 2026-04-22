@@ -1,0 +1,240 @@
+import utime
+
+from service.event_mesh import subscribe, publish_sync
+from usr.utils.logger import log_info, log_warn
+
+
+class VehicleRuntimePolicyService:
+    """
+    车辆运行策略编排：
+    - 基于 VehicleState 状态变化调整心跳间隔
+    - driving 起步阶段快速触发定位
+    - driving 稳态按 GNSS 速度自适应心跳
+    - parked 后上报一次停车定位并拉长心跳
+    """
+
+    DEFAULT_CONFIG = {
+        "driving_bootstrap_interval_s": 15,
+        "driving_bootstrap_window_s": 25,
+        "driving_speed_eval_interval_s": 5,
+        "stopped_interval_s": 120,
+        "parked_interval_s": 300,
+        "parked_loc_once_timeout_s": 60,
+        "parked_retry_interval_s": 60,
+        "state_poll_interval_s": 10,
+        "force_hot_start_on_driving_entry": True,
+    }
+
+    def __init__(self, config=None):
+        self.cfg = dict(self.DEFAULT_CONFIG)
+        if isinstance(config, dict):
+            self.cfg.update(config)
+
+        self._state = "unknown"
+        self._last_interval_s = None
+        self._driving_bootstrap_until = 0
+        self._last_speed_eval_ts = 0
+        self._last_state_poll_ts = 0
+
+        self._parked_report_done = False
+        self._parked_last_try_ts = 0
+
+        subscribe("VehicleState/Changed", self._on_vehicle_state_changed)
+        subscribe("Vehicle/StateChanged", self._on_vehicle_state_changed)
+
+    @staticmethod
+    def _safe_int(v, default_v):
+        try:
+            return int(v)
+        except Exception:
+            return int(default_v)
+
+    @staticmethod
+    def _safe_float(v, default_v):
+        try:
+            return float(v)
+        except Exception:
+            return float(default_v)
+
+    def _set_hb_interval(self, interval_s, reason):
+        iv = self._safe_int(interval_s, 60)
+        if iv < 10:
+            iv = 10
+        if self._last_interval_s == iv:
+            return True
+        ok = False
+        try:
+            ok = bool(publish_sync("Heartbeat/SetIntervalOverride", {"interval_s": iv}))
+        except Exception:
+            ok = False
+        if ok:
+            self._last_interval_s = iv
+            log_info("[VehiclePolicy] heartbeat={}s ({})".format(iv, reason))
+        return ok
+
+    def _clear_hb_interval_override(self, reason):
+        try:
+            publish_sync("Heartbeat/ClearIntervalOverride", None)
+            self._last_interval_s = None
+            log_info("[VehiclePolicy] heartbeat override cleared ({})".format(reason))
+            return True
+        except Exception:
+            return False
+
+    def _speed_to_interval_s(self, speed_kmh):
+        s = self._safe_float(speed_kmh, -1.0)
+        if s < 0:
+            return 60
+        if s < 5:
+            return 90
+        if s < 20:
+            return 60
+        if s < 60:
+            return 30
+        return 15
+
+    def _read_last_gnss_speed_kmh(self):
+        try:
+            last = publish_sync("Positioning/GetLast", None)
+        except Exception:
+            return None
+        if not isinstance(last, dict):
+            return None
+        if last.get("type") != "loc":
+            return None
+        data = last.get("data")
+        if not isinstance(data, (list, tuple)) or len(data) < 3:
+            return None
+        sp = data[2]
+        if not isinstance(sp, (int, float)):
+            return None
+        sp = float(sp)
+        if sp < 0:
+            sp = 0.0
+        return sp
+
+    def _trigger_driving_fast_fix(self):
+        if bool(self.cfg.get("force_hot_start_on_driving_entry", True)):
+            try:
+                publish_sync("GNSS/SetStartupOverride", "HOT")
+            except Exception:
+                pass
+        try:
+            publish_sync("Positioning/Trigger", True)
+        except Exception as e:
+            log_warn("[VehiclePolicy] trigger driving fix failed: {}".format(e))
+
+    def _try_report_parked_loc_once(self):
+        if self._parked_report_done:
+            return True
+        now = utime.time()
+        retry_s = self._safe_int(self.cfg.get("parked_retry_interval_s", 60), 60)
+        if self._parked_last_try_ts and (now - self._parked_last_try_ts) < retry_s:
+            return False
+        self._parked_last_try_ts = now
+
+        timeout_s = self._safe_int(self.cfg.get("parked_loc_once_timeout_s", 60), 60)
+        ok = False
+        try:
+            ok = bool(publish_sync("Positioning/LocOnce", {"timeout_s": timeout_s}))
+        except Exception:
+            ok = False
+        if ok:
+            self._parked_report_done = True
+            log_info("[VehiclePolicy] parked loc_once started")
+            return True
+
+        # 定位启动失败时确保关星，避免 parked 状态下 GNSS 长时间常开
+        try:
+            publish_sync("gnssEnable", False)
+        except Exception:
+            pass
+        log_warn("[VehiclePolicy] parked loc_once failed, GNSS forced off")
+        return False
+
+    def _on_vehicle_state_changed(self, topic, msg):
+        if not isinstance(msg, dict):
+            return False
+        new_state = msg.get("new_state")
+        old_state = msg.get("old_state")
+        if not isinstance(new_state, str):
+            return False
+        if not isinstance(old_state, str):
+            old_state = self._state
+        self._apply_state_transition(old_state, new_state)
+        return True
+
+    def _apply_state_transition(self, old_state, new_state):
+        if new_state == self._state and old_state == new_state:
+            return
+        self._state = new_state
+        now = utime.time()
+
+        if new_state == "driving":
+            self._parked_report_done = False
+            self._parked_last_try_ts = 0
+            win_s = self._safe_int(self.cfg.get("driving_bootstrap_window_s", 25), 25)
+            self._driving_bootstrap_until = now + max(5, win_s)
+            self._set_hb_interval(
+                self.cfg.get("driving_bootstrap_interval_s", 15),
+                "driving_bootstrap",
+            )
+            self._trigger_driving_fast_fix()
+            return
+
+        self._driving_bootstrap_until = 0
+        if new_state == "stopped":
+            self._set_hb_interval(self.cfg.get("stopped_interval_s", 120), "stopped")
+            return
+
+        if new_state == "parked":
+            self._set_hb_interval(self.cfg.get("parked_interval_s", 300), "parked")
+            self._try_report_parked_loc_once()
+            return
+
+        # unknown 等状态下回退到 HeartbeatApp 默认模式间隔
+        self._clear_hb_interval_override("state={}".format(new_state))
+
+    def _poll_vehicle_state_if_due(self):
+        now = utime.time()
+        poll_s = self._safe_int(self.cfg.get("state_poll_interval_s", 10), 10)
+        if self._last_state_poll_ts and (now - self._last_state_poll_ts) < poll_s:
+            return
+        self._last_state_poll_ts = now
+        try:
+            cur = publish_sync("VehicleState/Get", None)
+        except Exception:
+            cur = None
+        if isinstance(cur, str) and cur != self._state:
+            self._apply_state_transition(self._state, cur)
+
+    def _update_driving_interval_by_speed_if_due(self):
+        now = utime.time()
+        eval_s = self._safe_int(
+            self.cfg.get("driving_speed_eval_interval_s", 5), 5
+        )
+        if self._last_speed_eval_ts and (now - self._last_speed_eval_ts) < eval_s:
+            return
+        self._last_speed_eval_ts = now
+
+        if self._driving_bootstrap_until and now < self._driving_bootstrap_until:
+            self._set_hb_interval(
+                self.cfg.get("driving_bootstrap_interval_s", 15),
+                "driving_bootstrap_window",
+            )
+            return
+
+        speed = self._read_last_gnss_speed_kmh()
+        iv = self._speed_to_interval_s(speed)
+        if speed is None:
+            self._set_hb_interval(iv, "driving_speed_unknown")
+        else:
+            self._set_hb_interval(iv, "driving_speed_{:.1f}".format(speed))
+
+    def run_cycle(self):
+        self._poll_vehicle_state_if_due()
+        if self._state == "driving":
+            self._update_driving_interval_by_speed_if_due()
+            return
+        if self._state == "parked" and (not self._parked_report_done):
+            self._try_report_parked_loc_once()

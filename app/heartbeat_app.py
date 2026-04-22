@@ -30,6 +30,7 @@ class HeartbeatApp:
         self.mqtt = mqtt_client
         self._boot_report_sent = False
         self._last_report_ts = 0
+        self._interval_override_s = None
 
         self._pending_hb = False
         self._pending_start_ts = 0
@@ -37,6 +38,8 @@ class HeartbeatApp:
         self._pending_pos_snapshot = None
         self._pending_wait_timeout_s = 45
         subscribe("Heartbeat/TriggerNow", self._on_trigger_now)
+        subscribe("Heartbeat/SetIntervalOverride", self._on_set_interval_override)
+        subscribe("Heartbeat/ClearIntervalOverride", self._on_clear_interval_override)
 
     def _on_trigger_now(self, topic, msg):
         try:
@@ -54,7 +57,38 @@ class HeartbeatApp:
             return False
         return m == MODE_REGISTRATION
 
+    @staticmethod
+    def _sanitize_interval_s(v):
+        try:
+            x = int(v)
+        except Exception:
+            return None
+        if x < 10:
+            x = 10
+        if x > 24 * 3600:
+            x = 24 * 3600
+        return x
+
+    def _on_set_interval_override(self, topic, msg):
+        iv = None
+        if isinstance(msg, dict):
+            iv = self._sanitize_interval_s(msg.get("interval_s"))
+        else:
+            iv = self._sanitize_interval_s(msg)
+        if iv is None:
+            return False
+        self._interval_override_s = iv
+        log_info("[HB] interval override set: {}s".format(iv))
+        return True
+
+    def _on_clear_interval_override(self, topic, msg):
+        self._interval_override_s = None
+        log_info("[HB] interval override cleared")
+        return True
+
     def _interval_s(self):
+        if self._interval_override_s is not None:
+            return int(self._interval_override_s)
         try:
             mode = publish_sync("System/GetMode")
         except Exception as e:
@@ -224,11 +258,19 @@ class HeartbeatApp:
                 mode_str = None
             if not isinstance(mode_str, str) or not mode_str:
                 mode_str = "unknown"
+            vehicle_state = None
+            try:
+                vehicle_state = publish_sync("VehicleState/Get")
+            except Exception:
+                vehicle_state = None
+            if not isinstance(vehicle_state, str) or not vehicle_state:
+                vehicle_state = "unknown"
 
             hb = {
                 "device_id": device_id,
                 "battery": bat_percent,
                 "mode": mode_str,
+                "vehicle_state": vehicle_state,
             }
             if mode_str != MODE_REGISTRATION:
                 hb["location"] = self._read_location(pos_running)
