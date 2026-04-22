@@ -1,3 +1,5 @@
+import utime
+
 from service.event_mesh import publish_sync
 from service.device_info import get_device_id
 from service.imu_motion_service import ImuMotionService
@@ -21,24 +23,42 @@ class VehicleMotionApp:
         self.motion_service = ImuMotionService(
             config={
                 "impact_telemetry_cb": self._on_impact_telemetry,
-                # Tune event gating so >50 m/s2 spikes are more likely
-                # to surface as impact instead of being masked by cooldown/rearm.
-                "harsh_lin_mag_threshold_mps2": 30.0,
-                "harsh_burst_samples": 10,
+                # 调整为更易触发档：实车先提高召回，再按日志二次标定
+                "moving_confirm_ms": 120,
+                "stationary_confirm_ms": 8000,
+                "harsh_lin_mag_threshold_mps2": 16.0,
+                "harsh_burst_samples": 8,
                 "harsh_sample_gap_ms": 4,
                 "harsh_gravity_alpha": 0.96,
-                "harsh_cooldown_ms": 4000,
+                "harsh_cooldown_ms": 2500,
                 "harsh_rearm_quiet_mps2": 2.0,
-                "impact_lin_mag_threshold_mps2": 48.0,
-                "impact_burst_samples": 10,
+                "impact_lin_mag_threshold_mps2": 28.0,
+                "impact_burst_samples": 8,
                 "impact_sample_gap_ms": 3,
                 "impact_gravity_alpha": 0.96,
-                "impact_cooldown_ms": 2500,
+                "impact_cooldown_ms": 2000,
                 "impact_rearm_quiet_mps2": 2.5,
+                "minor_lin_mag_threshold_mps2": 4.8,
+                "minor_burst_samples": 8,
+                "minor_sample_gap_ms": 6,
+                "minor_cooldown_ms": 6000,
+                "minor_rearm_quiet_mps2": 1.5,
             }
         )
-        self.vehicle_state_service = VehicleStateMachineService()
+        self.vehicle_state_service = VehicleStateMachineService(
+            config={
+                "moving_confirm_events": 1,
+                "min_state_hold_ms": 1000,
+            }
+        )
         self._motion_enabled_by_mode = None
+        # 自适应主循环休眠建议：运动/事件窗口提频，其他时段降频省电
+        self._loop_sleep_cfg = {
+            "base_sleep_ms": 500,
+            "active_sleep_ms": 150,
+            "event_boost_window_ms": 15000,
+        }
+        self._boost_until_ms = None
 
     def _on_impact_telemetry(self, event_payload):
         if not self.mqtt or not isinstance(event_payload, dict):
@@ -67,6 +87,51 @@ class VehicleMotionApp:
             cur_mode = None
         return cur_mode != "Registration Model", cur_mode
 
+    @staticmethod
+    def _is_recent_tick(now_ms, ts_ms, window_ms):
+        if ts_ms is None:
+            return False
+        try:
+            return 0 <= utime.ticks_diff(now_ms, int(ts_ms)) <= int(window_ms)
+        except Exception:
+            return False
+
+    def _update_loop_sleep_hint(self):
+        now = utime.ticks_ms()
+        cfg = self._loop_sleep_cfg
+        win = int(cfg.get("event_boost_window_ms", 15000))
+        if win < 1000:
+            win = 1000
+
+        snap = self.motion_service.get_snapshot()
+        state = snap.get("state")
+        # moving 状态下直接保持高频，提升 driving/harsh 检测命中率
+        if state == "moving":
+            self._boost_until_ms = utime.ticks_add(now, win)
+            return
+
+        # 近期发生过动力学事件，保持一段高频窗口，避免漏采连续冲击
+        for k in ("impact_last_pub_ms", "harsh_last_pub_ms", "minor_last_pub_ms"):
+            if self._is_recent_tick(now, snap.get(k), win):
+                self._boost_until_ms = utime.ticks_add(now, win)
+                return
+
+    def get_recommended_loop_sleep_ms(self):
+        cfg = self._loop_sleep_cfg
+        base_ms = int(cfg.get("base_sleep_ms", 500))
+        active_ms = int(cfg.get("active_sleep_ms", 150))
+        if base_ms < 100:
+            base_ms = 100
+        if active_ms < 50:
+            active_ms = 50
+        if active_ms > base_ms:
+            active_ms = base_ms
+
+        now = utime.ticks_ms()
+        if self._boost_until_ms is not None and utime.ticks_diff(self._boost_until_ms, now) > 0:
+            return active_ms
+        return base_ms
+
     def run_cycle(self):
         should_enable_motion, cur_mode = self._should_enable_motion()
         if (
@@ -88,3 +153,4 @@ class VehicleMotionApp:
             return
         self.motion_service.run_cycle()
         self.vehicle_state_service.run_cycle()
+        self._update_loop_sleep_hint()

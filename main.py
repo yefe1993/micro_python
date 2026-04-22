@@ -17,6 +17,7 @@ from service.basic_event_service import BasicEventService
 from usr.utils.logger import log_info, log_debug, log_warn, log_error
 from service.mode_service import ModeService
 from service.gnss_fix_profile_service import GnssFixProfileService
+from service.vehicle_runtime_policy_service import VehicleRuntimePolicyService
 from app.heartbeat_app import HeartbeatApp
 from service.triple_watchdog import TripleWatchdog, default_mqtt_idle_seconds
 from service.report_queue import report_queue_flush
@@ -85,6 +86,7 @@ def main():
 
     hb_app = HeartbeatApp(mqtt_client)
     vehicle_motion_app = VehicleMotionApp(mqtt_client)
+    vehicle_policy_service = VehicleRuntimePolicyService()
 
     wd = TripleWatchdog()
     wd.start_hw_wdt()
@@ -114,8 +116,9 @@ def main():
 
             bat_app.run_cycle()
 
-            hb_app.run_cycle()
             vehicle_motion_app.run_cycle()
+            vehicle_policy_service.run_cycle()
+            hb_app.run_cycle()
 
             if mqtt_client and not mqtt_client.connected:
                 mqtt_client.try_reconnect()
@@ -136,7 +139,14 @@ def main():
             except Exception as _wde:
                 log_warn("[Watchdog] feed_all failed: {}".format(_wde))
 
-            utime.sleep_ms(500)
+            loop_sleep_ms = 500
+            try:
+                loop_sleep_ms = int(vehicle_motion_app.get_recommended_loop_sleep_ms())
+            except Exception:
+                loop_sleep_ms = 500
+            if loop_sleep_ms < 50:
+                loop_sleep_ms = 50
+            utime.sleep_ms(loop_sleep_ms)
 
             if utime.time() - last_tick_print >= 30:
                 gc.collect()

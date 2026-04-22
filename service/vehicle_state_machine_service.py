@@ -1,8 +1,8 @@
 import utime
 
-from usr.service.event_mesh import subscribe, publish_async
+from service.event_mesh import subscribe, publish_async
 from usr.utils.logger import log_info, log_warn
-from service.cycle_log_service import record_vehicle_event
+from usr.service.cycle_log_service import record_vehicle_event
 
 
 class VehicleStateMachineService:

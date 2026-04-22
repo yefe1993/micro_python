@@ -6,7 +6,7 @@ from machine import I2C
 from usr.service.event_mesh import subscribe, publish_async
 from usr.driver.mobile_detector import QMA6100P
 from usr.utils.logger import log_info, log_warn, log_error
-from service.cycle_log_service import record_vehicle_event
+from usr.service.cycle_log_service import record_vehicle_event
 
 
 class ImuMotionService:
