@@ -23,9 +23,14 @@ class VehicleMotionApp:
         self.motion_service = ImuMotionService(
             config={
                 "impact_telemetry_cb": self._on_impact_telemetry,
-                # 调整为更易触发档：实车先提高召回，再按日志二次标定
-                "moving_confirm_ms": 120,
-                "stationary_confirm_ms": 8000,
+                # 纯 IMU 判定优先提高 moving 召回，避免长时间停在 stopped/parked
+                "moving_confirm_ms": 80,
+                "stationary_confirm_ms": 12000,
+                "debounce_ms": 180,
+                "any_threshold": 0x10,
+                "enable_health_check_poll": True,
+                "health_check_interval_ms": 1200,
+                "degraded_poll_interval_ms": 200,
                 "harsh_lin_mag_threshold_mps2": 16.0,
                 "harsh_burst_samples": 8,
                 "harsh_sample_gap_ms": 4,
@@ -48,7 +53,10 @@ class VehicleMotionApp:
         self.vehicle_state_service = VehicleStateMachineService(
             config={
                 "moving_confirm_events": 1,
-                "min_state_hold_ms": 1000,
+                # 缩短状态最小驻留，降低 stop->driving 切换阻塞
+                "min_state_hold_ms": 600,
+                # stopped/parked -> driving 先给回落窗口，过滤开关门等短促扰动
+                "driving_enter_grace_ms": 3000,
             }
         )
         self._motion_enabled_by_mode = None

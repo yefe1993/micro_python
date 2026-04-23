@@ -1,6 +1,6 @@
 import utime
 
-from service.event_mesh import subscribe, publish_async
+from usr.service.event_mesh import subscribe, publish_async
 from usr.utils.logger import log_info, log_warn
 from usr.service.cycle_log_service import record_vehicle_event
 
@@ -32,6 +32,9 @@ class VehicleStateMachineService:
         "parked_enter_delay_ms": 180000,
         # 超过该时长未收到运动事件，状态退化为 unknown（0=禁用）
         "stale_timeout_ms": 0,
+        # stopped/parked -> driving 的预确认窗口（毫秒）：
+        # moving 达标后先等待该窗口，窗口内若回到 stationary 则取消进入 driving。
+        "driving_enter_grace_ms": 15000,
     }
 
     def __init__(self, config=None):
@@ -55,6 +58,7 @@ class VehicleStateMachineService:
         self._stationary_streak = 0
         self._stationary_since_ms = 0
         self._stopped_since_ms = 0
+        self._driving_candidate_since_ms = 0
 
         subscribe("Vehicle/MotionChanged", self._on_motion_changed)
         subscribe("Motion/Changed", self._on_motion_changed)
@@ -110,6 +114,37 @@ class VehicleStateMachineService:
         self._publish_changed(old_state, new_state, reason)
         return True
 
+    def _clear_driving_candidate(self):
+        self._driving_candidate_since_ms = 0
+
+    def _arm_or_commit_driving_candidate(self):
+        grace_ms = self._safe_int(self.cfg.get("driving_enter_grace_ms", 3000), 3000)
+        if self._state not in (self.STATE_STOPPED, self.STATE_PARKED) or grace_ms <= 0:
+            self._clear_driving_candidate()
+            self._set_state(self.STATE_DRIVING, "motion_moving")
+            return
+
+        now = utime.ticks_ms()
+        if self._driving_candidate_since_ms <= 0:
+            self._driving_candidate_since_ms = now
+            log_info(
+                "[VehicleState] driving candidate armed (state={}, grace={}ms)".format(
+                    self._state, grace_ms
+                )
+            )
+            return
+
+        if utime.ticks_diff(now, self._driving_candidate_since_ms) < grace_ms:
+            return
+
+        if self._set_state(self.STATE_DRIVING, "motion_moving_grace_passed"):
+            self._clear_driving_candidate()
+
+    def _update_driving_candidate_if_due(self):
+        if self._driving_candidate_since_ms <= 0:
+            return
+        self._arm_or_commit_driving_candidate()
+
     def _consume_motion_state(self, motion_state):
         if motion_state == "moving":
             self._moving_streak += 1
@@ -119,11 +154,14 @@ class VehicleStateMachineService:
             need = self._safe_int(self.cfg.get("moving_confirm_events", 1), 1)
             if self._moving_streak >= max(1, need):
                 self._moving_streak = 0
-                self._set_state(self.STATE_DRIVING, "motion_moving")
+                self._arm_or_commit_driving_candidate()
             return
 
         if motion_state == "stationary":
             now = utime.ticks_ms()
+            if self._driving_candidate_since_ms > 0:
+                self._clear_driving_candidate()
+                log_info("[VehicleState] driving candidate cancelled by stationary")
             if self._stationary_since_ms <= 0:
                 self._stationary_since_ms = now
             self._stationary_streak += 1
@@ -163,6 +201,7 @@ class VehicleStateMachineService:
             self._stationary_streak = 0
             self._stationary_since_ms = 0
             self._stopped_since_ms = 0
+            self._clear_driving_candidate()
             self._set_state(self.STATE_UNKNOWN, "motion_fault")
             return
 
@@ -171,6 +210,7 @@ class VehicleStateMachineService:
         self._stationary_streak = 0
         self._stationary_since_ms = 0
         self._stopped_since_ms = 0
+        self._clear_driving_candidate()
 
     def _on_motion_changed(self, topic, msg):
         if not isinstance(msg, dict):
@@ -182,6 +222,8 @@ class VehicleStateMachineService:
         return True
 
     def run_cycle(self):
+        self._update_driving_candidate_if_due()
+
         # stopped 持续超过门槛后自动进入 parked
         if self._state == self.STATE_STOPPED and self._stopped_since_ms > 0:
             now = utime.ticks_ms()
@@ -206,6 +248,7 @@ class VehicleStateMachineService:
             self._stationary_streak = 0
             self._stationary_since_ms = 0
             self._stopped_since_ms = 0
+            self._clear_driving_candidate()
             self._set_state(self.STATE_UNKNOWN, "motion_stale_timeout")
 
     def get_snapshot(self):
@@ -217,6 +260,7 @@ class VehicleStateMachineService:
             "stationary_streak": self._stationary_streak,
             "stationary_since_ms": self._stationary_since_ms,
             "stopped_since_ms": self._stopped_since_ms,
+            "driving_candidate_since_ms": self._driving_candidate_since_ms,
             "last_motion_payload": self._last_motion_payload,
             "config": {
                 "moving_confirm_events": self.cfg.get("moving_confirm_events"),
@@ -225,6 +269,7 @@ class VehicleStateMachineService:
                 "stop_to_parked_delay_ms": self.cfg.get("stop_to_parked_delay_ms"),
                 "parked_enter_delay_ms": self.cfg.get("parked_enter_delay_ms"),
                 "stale_timeout_ms": self.cfg.get("stale_timeout_ms"),
+                "driving_enter_grace_ms": self.cfg.get("driving_enter_grace_ms"),
             },
         }
 
@@ -249,4 +294,5 @@ class VehicleStateMachineService:
         self._stationary_streak = 0
         self._stationary_since_ms = 0
         self._stopped_since_ms = 0
+        self._clear_driving_candidate()
         return True

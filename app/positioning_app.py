@@ -183,13 +183,6 @@ class PositioningApp:
                 d["acc"] = "{:.2f}".format(ac)
             else:
                 d["acc"] = ac
-        if (
-            speed_num is not None
-            and hdop_num is not None
-            and speed_num < 1.0
-            and hdop_num < 2.5
-        ):
-            d["speed"] = "0.00"
         return d
 
     @staticmethod
