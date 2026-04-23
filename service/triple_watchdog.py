@@ -31,13 +31,20 @@ _HW_WDT_OVERRIDE_PATH = "/usr/.wdt_period_s"
 
 
 def _safe_reset():
-    try:
-        machine.reset()
-    except Exception:
+    # 优先软复位；若软复位异常，则兜底为模组级重启。
+    for i in range(2):
         try:
             machine.reset()
-        except Exception:
-            pass
+            return
+        except Exception as e:
+            log_warn("[Watchdog] machine.reset failed (try {}): {}".format(i + 1, e))
+    try:
+        from misc import Power
+
+        log_error("[Watchdog] fallback to Power.powerRestart()")
+        Power.powerRestart()
+    except Exception as e:
+        log_error("[Watchdog] Power.powerRestart failed: {}".format(e))
 
 
 class TripleWatchdog:

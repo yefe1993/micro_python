@@ -38,6 +38,18 @@ try:
 except ImportError:
     rollback_service = None
 
+_LOOP_STAGE_WARN_MS = 8000
+
+
+def _log_slow_stage(stage, start_ms, warn_ms=_LOOP_STAGE_WARN_MS):
+    """主循环慢调用打点：仅在超过阈值时告警。"""
+    try:
+        cost = utime.ticks_diff(utime.ticks_ms(), start_ms)
+    except Exception:
+        return
+    if cost >= int(warn_ms):
+        log_warn("[Main][Slow] {} took {}ms (warn={}ms)".format(stage, cost, warn_ms))
+
 
 def main():
     """
@@ -109,33 +121,54 @@ def main():
     while True:
         try:
             wd.tick_main()
+            _loop_start_ms = utime.ticks_ms()
             if try_inplace_ota_reload_in_loop(wd, mqtt_client):
                 return
 
+            _t = utime.ticks_ms()
             app.run_cycle()
+            _log_slow_stage("PositioningApp.run_cycle", _t)
 
+            _t = utime.ticks_ms()
             bat_app.run_cycle()
+            _log_slow_stage("BatteryApp.run_cycle", _t)
 
+            _t = utime.ticks_ms()
             vehicle_motion_app.run_cycle()
+            _log_slow_stage("VehicleMotionApp.run_cycle", _t)
+
+            _t = utime.ticks_ms()
             vehicle_policy_service.run_cycle()
+            _log_slow_stage("VehicleRuntimePolicyService.run_cycle", _t)
+
+            _t = utime.ticks_ms()
             hb_app.run_cycle()
+            _log_slow_stage("HeartbeatApp.run_cycle", _t)
 
             if mqtt_client and not mqtt_client.connected:
+                _t = utime.ticks_ms()
                 mqtt_client.try_reconnect()
+                _log_slow_stage("mqtt_client.try_reconnect", _t)
 
                 try:
+                    _t = utime.ticks_ms()
                     mqtt_client.maybe_recover_network()
+                    _log_slow_stage("mqtt_client.maybe_recover_network", _t)
                 except Exception:
                     pass
 
             if mqtt_client and mqtt_client.connected:
                 try:
+                    _t = utime.ticks_ms()
                     report_queue_flush(mqtt_client)
+                    _log_slow_stage("report_queue_flush", _t)
                 except Exception:
                     pass
 
             try:
+                _t = utime.ticks_ms()
                 wd.feed_all(mqtt_client, app, mqtt_idle_s)
+                _log_slow_stage("wd.feed_all", _t)
             except Exception as _wde:
                 log_warn("[Watchdog] feed_all failed: {}".format(_wde))
 
@@ -147,6 +180,7 @@ def main():
             if loop_sleep_ms < 50:
                 loop_sleep_ms = 50
             utime.sleep_ms(loop_sleep_ms)
+            _log_slow_stage("main_loop(total-no-sleep)", _loop_start_ms, warn_ms=15000)
 
             if utime.time() - last_tick_print >= 30:
                 gc.collect()
