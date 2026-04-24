@@ -1,6 +1,6 @@
 import utime
 
-from usr.service.event_mesh import subscribe, publish_async
+from service.event_mesh import subscribe, publish_async
 from usr.utils.logger import log_info, log_warn
 from usr.service.cycle_log_service import record_vehicle_event
 
@@ -34,7 +34,7 @@ class VehicleStateMachineService:
         "stale_timeout_ms": 0,
         # stopped/parked -> driving 的预确认窗口（毫秒）：
         # moving 达标后先等待该窗口，窗口内若回到 stationary 则取消进入 driving。
-        "driving_enter_grace_ms": 15000,
+        "driving_enter_grace_ms": 3000,
     }
 
     def __init__(self, config=None):

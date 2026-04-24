@@ -3,7 +3,7 @@ import utime
 import machine
 from machine import I2C
 
-from usr.service.event_mesh import subscribe, publish_async
+from service.event_mesh import subscribe, publish_async
 from usr.driver.mobile_detector import QMA6100P
 from usr.utils.logger import log_info, log_warn, log_error
 from usr.service.cycle_log_service import record_vehicle_event
@@ -62,7 +62,7 @@ class ImuMotionService:
         # 每周期用本周期采样均值更新重力估计：g = alpha*g + (1-alpha)*mean（越大越慢跟）
         "harsh_gravity_alpha": 0.97,
         # 线性加速度模长阈值（m/s²），需实车标定；过低易在 moving 时刷屏
-        "harsh_lin_mag_threshold_mps2": 30.0,
+        "harsh_lin_mag_threshold_mps2": 10.0,
         "harsh_burst_samples": 12,
         "harsh_sample_gap_ms": 5,
         "harsh_cooldown_ms": 6000,
@@ -73,7 +73,7 @@ class ImuMotionService:
         # 撞击检测（与 harsh 分离）：默认不依赖 moving，可检测驻车被碰撞
         "enable_impact_event": True,
         # 撞击峰值阈值（m/s²），默认约 2.2g，需实车标定
-        "impact_lin_mag_threshold_mps2": 50.0,
+        "impact_lin_mag_threshold_mps2": 20.0,
         "impact_burst_samples": 8,
         "impact_sample_gap_ms": 2,
         "impact_cooldown_ms": 8000,
@@ -85,7 +85,7 @@ class ImuMotionService:
         "impact_gravity_alpha": 0.95,
         # 轻微扰动：仅在 IMU stationary 时检测，阈值低于 harsh、通常低于 impact
         "enable_minor_event": True,
-        "minor_lin_mag_threshold_mps2": 10.0,
+        "minor_lin_mag_threshold_mps2": 5.0,
         "minor_burst_samples": 10,
         "minor_sample_gap_ms": 6,
         "minor_cooldown_ms": 10000,
