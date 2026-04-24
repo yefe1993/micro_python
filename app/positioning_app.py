@@ -4,6 +4,7 @@ from service.event_mesh import subscribe, publish_sync
 from service.mode_constants import MODE_FIND_CAR
 from driver.lbs import LBS
 from service.cycle_log_service import record_gnss_attempt, gnss_attempt_open
+from service.gnss_sbas import is_nmea_dgps_like
 from usr.utils.logger import log_info, log_debug, log_warn, log_error
 from usr.utils.timeutil import rtc_unix_ts, rtc_unix_ts_int
 from usr.utils.cbor_min import dumps as cbor_dumps
@@ -117,10 +118,14 @@ class PositioningApp:
                     out.append(round(x, 6))
                 elif i == 2:
                     out.append(round(x, 2))
+                elif i == 6:
+                    out.append(int(x) if x == int(x) else x)
                 else:
                     out.append(round(x, 2))
             elif isinstance(x, int) and i == 2:
                 out.append(round(float(x), 2))
+            elif isinstance(x, int) and i == 6:
+                out.append(x)
             else:
                 out.append(x)
         return out
@@ -130,8 +135,8 @@ class PositioningApp:
         """
         构造 t=loc 的 d 中 GNSS 标量字段。
         speed（及浮点数值）用定长十进制字符串写入，避免 ujson 打印 IEEE 浮点长尾。
-        兼容两类 GNSS 数据：
-        - [lat, lng, speed, sat_used, snr_avg, hdop]
+        兼容 GNSS 数据：
+        - [lat, lng, speed, sat_used, snr_avg, hdop] 或末尾含 fix_quality（第 7 元）
         - [lat, lng, speed, acc]（兼容旧格式）
         """
         d = {}
@@ -166,6 +171,12 @@ class PositioningApp:
                 d["hdop"] = "{:.2f}".format(float(hd))
             else:
                 d["hdop"] = hd
+            if len(data) >= 7:
+                fq = data[6]
+                if isinstance(fq, int):
+                    d["fix_quality"] = fq
+                    if is_nmea_dgps_like(fq):
+                        d["dgps_sbas_like"] = 1
         elif len(data) >= 5:
             su = data[3]
             sa = data[4]
@@ -183,13 +194,6 @@ class PositioningApp:
                 d["acc"] = "{:.2f}".format(ac)
             else:
                 d["acc"] = ac
-        if (
-            speed_num is not None
-            and hdop_num is not None
-            and speed_num < 1.0
-            and hdop_num < 2.5
-        ):
-            d["speed"] = "0.00"
         return d
 
     @staticmethod
