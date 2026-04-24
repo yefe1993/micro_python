@@ -8,6 +8,7 @@ from usr.utils.logger import log_debug, log_info, log_warn, log_error
 
 from driver.gnss_uart import ATGM336H
 from service.event_mesh import publish_sync as _event_publish_sync, subscribe as _event_subscribe
+from service.gnss_sbas import GGA_Q_UNKNOWN, SbasModule
 
 
 class _LogShim:
@@ -75,9 +76,10 @@ class GNSS:
         # 具体以模块硬件/固件是否支持为准；不支持时模块通常会忽略不存在的系统。
         # 若需纯海外双模可改为 5=GPS+GLONASS；纯国内可改为 3=GPS+北斗。
         self._pcas04_mode = 7
-        # PCAS15：在 PCAS04 之后打开 SBAS（含 EGNOS/WAAS 等）与 QZSS（中科协议 V4.2 示例）。
-        # 伽利略（Galileo）不在 PCAS04 的 1~7 枚举里；7N76 若需显式开关以该型号《编程指南》为准，可用串口看是否出现 $GAGSV/$GAGGA。
-        self._enable_pcas15_sbas_qzss = True
+        # PCAS15：SBAS/QZSS 独立模块（service.gnss_sbas）；伽利略不在 PCAS04 的 1~7 枚举里。
+        self._sbas = SbasModule(
+            enabled=True, sbas_enabled=True, qzss_enabled=True
+        )
         # 下一次 start() 时强制覆盖热温冷策略（一次性，由 PositioningApp 等在 HOT 超时后改 WARM）
         self._startup_mode_override = None
 
@@ -95,6 +97,10 @@ class GNSS:
             pass
         try:
             _event_subscribe("GNSS/SetStartupOverride", self._on_set_startup_override)
+        except Exception:
+            pass
+        try:
+            _event_subscribe("GNSS/SetSbas", self._on_set_sbas)
         except Exception:
             pass
 
@@ -204,7 +210,7 @@ class GNSS:
     def _save_last_fix(self, data):
         """
         保存最近一次有效定位，供下次启动评估是否可 Hot/Warm。
-        data: [lat, lng, speed, sat_used, snr_avg, hdop]
+        data: [lat, lng, speed, sat_used, snr_avg, hdop] 或含第 7 元 fix_quality
         """
         try:
             if not isinstance(data, (list, tuple)) or len(data) < 2:
@@ -231,6 +237,8 @@ class GNSS:
                 "snr_avg": snr_avg,
                 "hdop": hdop,
             }
+            if len(data) >= 7 and isinstance(data[6], int) and data[6] >= 0:
+                obj["fix_quality"] = int(data[6])
             with open(self._last_fix_path, "w") as f:
                 f.write(ujson.dumps(obj))
         except Exception:
@@ -296,20 +304,38 @@ class GNSS:
         self._log.info("GNSS constellation mode set to PCAS04 mode={}".format(self._pcas04_mode))
         return True
 
-    def _apply_pcas15_sbas_qzss(self):
-        """打开 SBAS 与 QZSS（与 PCAS04 互补；校验由 nmea() 计算）。"""
-        if not getattr(self, "_enable_pcas15_sbas_qzss", False):
-            return
-        for body, tag in (
-            ("PCAS15,4,FFFF", "SBAS"),
-            ("PCAS15,5,1F", "QZSS"),
-        ):
-            try:
-                self.dev.write(self.dev.nmea(body))
-                self._log.info("PCAS15 {}: {}".format(tag, body))
-                utime.sleep_ms(120)
-            except Exception as e:
-                self._log.warn("PCAS15 {} failed: {}".format(tag, e))
+    def _on_set_sbas(self, topic, msg):
+        """
+        运行时调整 SBAS/QZSS 策略（PCAS15 在下次 GNSS 线程 start 时生效）。
+        msg: True/False 等价于总开关 enabled；或 dict：
+             enabled, sbas, qzss (bool)；sbas_body, qzss_body (str，可选)。
+        """
+        try:
+            if isinstance(msg, dict):
+                if "enabled" in msg:
+                    self._sbas.enabled = bool(msg["enabled"])
+                if "sbas" in msg:
+                    self._sbas.sbas_enabled = bool(msg["sbas"])
+                if "qzss" in msg:
+                    self._sbas.qzss_enabled = bool(msg["qzss"])
+                b = msg.get("sbas_body")
+                if isinstance(b, str) and b.strip():
+                    self._sbas.sbas_body = b.strip()
+                b = msg.get("qzss_body")
+                if isinstance(b, str) and b.strip():
+                    self._sbas.qzss_body = b.strip()
+            else:
+                self._sbas.enabled = bool(msg)
+            self._log.info(
+                "SBAS policy: enabled={} sbas={} qzss={}".format(
+                    self._sbas.enabled,
+                    self._sbas.sbas_enabled,
+                    self._sbas.qzss_enabled,
+                )
+            )
+        except Exception:
+            pass
+        return True
 
     def _on_aid_epo(self, topic, msg):
         """
@@ -625,9 +651,11 @@ class GNSS:
         GGA 单行到达时须从第 8 字段读 HDOP（_extract_sat_stats 仅扫 GSA/GSV，否则 HDOP 恒为无效）。
         :param raw: 原始串口数据
         :return: 解析后的定位数组 或 None
-                 [lat, lng, speed, sat_used, snr_avg, hdop]
+                 [lat, lng, speed, sat_used, snr_avg, hdop, fix_quality]
+                 fix_quality: NMEA GGA 质量（见 service.gnss_sbas），无 GGA 时为 -1。
         """
         sat_used, snr_avg, hdop = self._extract_sat_stats(raw)
+        fix_quality_out = SbasModule.fix_quality_from_nmea(raw)
 
         if sat_used > 0:
             self._sat_used_cache = sat_used
@@ -702,7 +730,15 @@ class GNSS:
                     lng = _to_deg(parts[5], parts[6], False)
                     speed = float(parts[7]) * 1.852 if parts[7] else 0.0
                     speed = round(speed, 2)
-                    return [lat, lng, speed, sat_used, snr_avg, hdop]
+                    return [
+                        lat,
+                        lng,
+                        speed,
+                        sat_used,
+                        snr_avg,
+                        hdop,
+                        fix_quality_out,
+                    ]
                 except Exception:
                     continue
 
@@ -763,7 +799,12 @@ class GNSS:
                         rmc_status, gga_fix_flag, gga_num_sv, out_hdop
                     )
                 )
-                return [gga_lat, gga_lng, 0.0, sat_used, snr_avg, out_hdop]
+                fq = fix_quality_out
+                if fq == GGA_Q_UNKNOWN or (
+                    isinstance(gga_fix_flag, int) and gga_fix_flag > fq
+                ):
+                    fq = int(gga_fix_flag)
+                return [gga_lat, gga_lng, 0.0, sat_used, snr_avg, out_hdop, fq]
 
         if rmc_seen and rmc_status != "A":
             # self._log.info(
@@ -827,7 +868,7 @@ class GNSS:
             except Exception as e:
                 self._log.warn("PCAS04 constellation set failed: {}".format(e))
 
-            self._apply_pcas15_sbas_qzss()
+            self._sbas.apply_to_device(self.dev, self._log)
 
             # 热/温/冷启动：CASIC 手册 $PCAS10,rs（接收机重启）
             # rs: 0=Hot 1=Warm 2=Cold 3=Factory（勿用 3 除非恢复出厂）
