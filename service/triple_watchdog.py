@@ -31,13 +31,17 @@ _HW_WDT_OVERRIDE_PATH = "/usr/.wdt_period_s"
 
 
 def _safe_reset():
-    # 优先软复位；若软复位异常，则兜底为模组级重启。
-    for i in range(2):
-        try:
-            machine.reset()
-            return
-        except Exception as e:
-            log_warn("[Watchdog] machine.reset failed (try {}): {}".format(i + 1, e))
+    # 优先软复位；若平台不支持 reset 或调用异常，则兜底为模组级重启。
+    reset_fn = getattr(machine, "reset", None)
+    if callable(reset_fn):
+        for i in range(2):
+            try:
+                reset_fn()
+                return
+            except Exception as e:
+                log_warn("[Watchdog] machine.reset failed (try {}): {}".format(i + 1, e))
+    else:
+        log_warn("[Watchdog] machine.reset unavailable on this platform")
     try:
         from misc import Power
 
@@ -62,6 +66,8 @@ class TripleWatchdog:
         self._hw_wdt = None
         self._monitor_started = False
         self._enabled = True
+        self._busy_until_ts = 0
+        self._busy_reason = None
 
     
     def start_hw_wdt(self):
@@ -119,6 +125,27 @@ class TripleWatchdog:
         """主循环每圈调用一次，表示 Python 主线程仍在推进。"""
         self._main_tick_ts = utime.time()
 
+    def mark_busy(self, grace_s, reason=None):
+        """
+        标记主循环进入可预期长耗时阶段（如网络重连），在 grace_s 内放宽 L1 触发。
+        该窗口到期后自动恢复正常检测，避免无限豁免。
+        """
+        try:
+            gs = int(grace_s)
+        except Exception:
+            gs = 0
+        if gs <= 0:
+            return
+        now = utime.time()
+        until_ts = now + gs
+        if until_ts > self._busy_until_ts:
+            self._busy_until_ts = until_ts
+            self._busy_reason = reason if reason else "busy"
+
+    def clear_busy(self):
+        self._busy_until_ts = 0
+        self._busy_reason = None
+
     def start_main_monitor(self):
         """启动独立线程，周期性检查主循环是否卡死。"""
         if self._monitor_started:
@@ -145,6 +172,8 @@ class TripleWatchdog:
                 now = utime.time()
                 last = self._main_tick_ts
                 if last <= 0:
+                    continue
+                if self._busy_until_ts > now:
                     continue
                 if now - last > self._main_stuck_s:
                     log_error(

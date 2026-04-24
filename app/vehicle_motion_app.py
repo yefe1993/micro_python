@@ -56,7 +56,7 @@ class VehicleMotionApp:
                 # 缩短状态最小驻留，降低 stop->driving 切换阻塞
                 "min_state_hold_ms": 600,
                 # stopped/parked -> driving 先给回落窗口，过滤开关门等短促扰动
-                "driving_enter_grace_ms": 3000,
+                "driving_enter_grace_ms": 15000,
             }
         )
         self._motion_enabled_by_mode = None

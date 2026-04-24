@@ -7,6 +7,14 @@ try:
     import net
 except Exception:
     net = None
+try:
+    import dataCall
+except Exception:
+    dataCall = None
+try:
+    import checkNet
+except Exception:
+    checkNet = None
 from umqtt import MQTTClient
 from service.event_mesh import publish_sync
 from service.device_info import get_device_id
@@ -108,6 +116,7 @@ class MQTTClientApp:
         self._ctrl_token_ttl_s = 10 * 60  
         self._ctrl_token_max = 120  
         self._ctrl_token_seen = {}  
+        self._last_net_precheck_warn_ts = 0
         
         
         
@@ -170,6 +179,80 @@ class MQTTClientApp:
         if interval < self._reconnect_base_interval:
             interval = self._reconnect_base_interval
         self._reconnect_interval = interval
+
+    def _network_precheck_ok(self):
+        """
+        连接前快速预检查：若蜂窝数据明确未就绪，则跳过本轮 connect，
+        避免在无网状态下进入长阻塞连接。
+        """
+        registered = None
+        data_connected = None
+        ip = None
+
+        try:
+            if checkNet and hasattr(checkNet, "getState"):
+                st = checkNet.getState()
+                if isinstance(st, int):
+                    registered = st == 1
+                elif isinstance(st, dict):
+                    if "registered" in st:
+                        registered = bool(st.get("registered"))
+                    elif "ready" in st:
+                        registered = bool(st.get("ready"))
+        except Exception:
+            pass
+
+        if dataCall and hasattr(dataCall, "getInfo"):
+            for args in ((1, 0), (1, 1), (0, 0)):
+                try:
+                    info = dataCall.getInfo(args[0], args[1])
+                    if isinstance(info, dict):
+                        if "state" in info:
+                            data_connected = bool(info.get("state"))
+                        cand = info.get("ip") or info.get("IP")
+                        if isinstance(cand, str) and cand.strip():
+                            ip = cand.strip()
+                    elif isinstance(info, (list, tuple)):
+                        try:
+                            v = info[2]
+                            if (
+                                isinstance(v, (list, tuple))
+                                and len(v) >= 3
+                                and isinstance(v[2], str)
+                            ):
+                                cand = v[2].strip()
+                                if cand and cand != "::":
+                                    ip = cand
+                                    if "." in cand:
+                                        data_connected = True
+                        except Exception:
+                            pass
+                    if ip or data_connected is not None:
+                        break
+                except Exception:
+                    pass
+
+        if data_connected is None and dataCall and hasattr(dataCall, "getState"):
+            try:
+                st = dataCall.getState(1)
+                if isinstance(st, int):
+                    data_connected = st == 1
+            except Exception:
+                pass
+
+        # 仅在明确“不就绪”时拦截；未知状态不阻塞重连，避免误判。
+        if data_connected is False:
+            return False
+        if registered is False and data_connected is None:
+            return False
+        return True
+
+    def _log_precheck_skip(self):
+        now = utime.time()
+        if now - self._last_net_precheck_warn_ts < 120:
+            return
+        self._last_net_precheck_warn_ts = now
+        log_warn("[MQTT] Skip reconnect: network/data not ready")
 
     def check_logic_watchdog(self, max_idle_s=None):
         """
@@ -549,6 +632,10 @@ class MQTTClientApp:
             return
         now = utime.time()
         if now - self._last_reconnect_ts < self._reconnect_interval:
+            return
+        if not self._network_precheck_ok():
+            self._last_reconnect_ts = now
+            self._log_precheck_skip()
             return
         self._last_reconnect_ts = now
         log_info("[MQTT] Trying reconnect...")

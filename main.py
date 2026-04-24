@@ -146,16 +146,26 @@ def main():
             _log_slow_stage("HeartbeatApp.run_cycle", _t)
 
             if mqtt_client and not mqtt_client.connected:
-                _t = utime.ticks_ms()
-                mqtt_client.try_reconnect()
-                _log_slow_stage("mqtt_client.try_reconnect", _t)
-
                 try:
-                    _t = utime.ticks_ms()
-                    mqtt_client.maybe_recover_network()
-                    _log_slow_stage("mqtt_client.maybe_recover_network", _t)
+                    wd.mark_busy(240, reason="mqtt_reconnect")
                 except Exception:
                     pass
+                try:
+                    _t = utime.ticks_ms()
+                    mqtt_client.try_reconnect()
+                    _log_slow_stage("mqtt_client.try_reconnect", _t)
+
+                    try:
+                        _t = utime.ticks_ms()
+                        mqtt_client.maybe_recover_network()
+                        _log_slow_stage("mqtt_client.maybe_recover_network", _t)
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        wd.clear_busy()
+                    except Exception:
+                        pass
 
             if mqtt_client and mqtt_client.connected:
                 try:
