@@ -98,9 +98,9 @@ class BatteryApp:
                     self._report_charging_change(current)
                     try:
                         if current:
-                            record_charging_start()
+                            record_charging_start(module="battery_app")
                         else:
-                            record_charging_end()
+                            record_charging_end(module="battery_app")
                     except Exception:
                         pass
 

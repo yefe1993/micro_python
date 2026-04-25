@@ -251,26 +251,17 @@
 - `totals`
   - `reboot_total`
   - `watchdog_trigger_total`
-- `summaries`
-  - `mode_switch_count`
-  - `mqtt_connect_attempt_count`
-  - `mqtt_connect_success_count`
-  - `gnss_attempt_count`
-  - `gnss_success_count`
-  - `charging_session_count`
-  - `watchdog_trigger_count`
-  - `reset_cause_count`
-  - `device_reboot_count`
-  - `vehicle_event_count`
-- `data`
+- `data`（各数组条数与成功数由云端对 `data` 内数组自行 `len` / 累加；**明细中不含 `module`/`source` 字段**）
   - `mode_switches`: `[{ts, mode}]`
-  - `mqtt_connect_attempts`: `[{ts, ok}]`
-  - `gnss_attempts`: `[{open_ts, end_ts, method, success, ttff_s}]`
+  - `mqtt_connect_attempts`: `{connect_ok, connect_fail, tx_ok, tx_fail, tx_bytes_total, connect_fail_ts, tx_fail_ts}`
+    - 连接尝试与发送按 `event+ok` 聚合计数，失败时间戳单独列表输出
+  - `gnss_attempts`: `[{open_ts, method, success, ttff_s}]`
   - `charging_sessions`: `[{start_ts, end_ts}]`
   - `watchdog_triggers`: `[{ts, reason}]`
-  - `reset_causes`: `[{ts, reset_cause}]`
   - `device_reboots`: `[{ts, total_reboots}]`
-  - `vehicle_events`: `[{kind, ... , ts}]`
+  - `vehicle_events`: 轻量车辆事件数组，包含：
+    - `kind=vehicle_state`：状态切换（`old_state/new_state/ts`）
+    - `kind=minor_disturbance|harsh_dynamics|impact_collision`：轻微/剧烈/撞击（`lin_mag_mps2/ts`）
 
 示例：
 ```json
@@ -283,31 +274,23 @@
       "reboot_total": 3,
       "watchdog_trigger_total": 1
     },
-    "summaries": {
-      "mode_switch_count": 2,
-      "mqtt_connect_attempt_count": 5,
-      "mqtt_connect_success_count": 4,
-      "gnss_attempt_count": 6,
-      "gnss_success_count": 4,
-      "charging_session_count": 1,
-      "watchdog_trigger_count": 1,
-      "reset_cause_count": 1,
-      "device_reboot_count": 1,
-      "vehicle_event_count": 2
-    },
     "data": {
       "mode_switches": [
         { "ts": 1710000000, "mode": "normal" },
         { "ts": 1710000600, "mode": "power_saving" }
       ],
-      "mqtt_connect_attempts": [
-        { "ts": 1710000010, "ok": 1 },
-        { "ts": 1710001210, "ok": 0 }
-      ],
+      "mqtt_connect_attempts": {
+        "connect_ok": 1,
+        "connect_fail": 1,
+        "tx_ok": 12,
+        "tx_fail": 0,
+        "tx_bytes_total": 1270,
+        "connect_fail_ts": [1710000018],
+        "tx_fail_ts": []
+      },
       "gnss_attempts": [
         {
           "open_ts": 1710000100,
-          "end_ts": 1710000115,
           "method": "periodic",
           "success": 1,
           "ttff_s": 15.0
@@ -319,15 +302,31 @@
       "watchdog_triggers": [
         { "ts": 1710000900, "reason": "mqtt_idle_timeout" }
       ],
-      "reset_causes": [
-        { "ts": 1710000000, "reset_cause": { "raw": 1, "name": "WDT_RESET" } }
-      ],
       "device_reboots": [
         { "ts": 1710000000, "total_reboots": 3 }
       ],
       "vehicle_events": [
-        { "kind": "impact_collision", "lin_mag_mps2": 56.12, "state": "stationary", "ts": 1710000300 },
-        { "kind": "harsh_dynamics", "lin_mag_mps2": 33.47, "state": "moving", "ts": 1710000312 }
+        {
+          "kind": "vehicle_state",
+          "old_state": "unknown",
+          "new_state": "stopped",
+          "ts": 1710000300
+        },
+        {
+          "kind": "minor_disturbance",
+          "lin_mag_mps2": 6.12,
+          "ts": 1710000310
+        },
+        {
+          "kind": "harsh_dynamics",
+          "lin_mag_mps2": 13.88,
+          "ts": 1710000316
+        },
+        {
+          "kind": "impact_collision",
+          "lin_mag_mps2": 28.41,
+          "ts": 1710000320
+        }
       ]
     }
   },
@@ -531,16 +530,14 @@
 | `d.totals` | object | Y | 累计统计对象 |
 | `d.totals.reboot_total` | int | Y | 累计重启次数 |
 | `d.totals.watchdog_trigger_total` | int | Y | 累计看门狗触发次数 |
-| `d.summaries` | object | Y | 本次批次摘要统计 |
 | `d.data` | object | Y | 明细数据对象 |
 | `d.data.mode_switches` | array | Y | 元素 `{ts:int, mode:string}` |
-| `d.data.mqtt_connect_attempts` | array | Y | 元素 `{ts:int, ok:int}` |
-| `d.data.gnss_attempts` | array | Y | 元素 `{open_ts,end_ts,method,success,ttff_s}` |
+| `d.data.mqtt_connect_attempts` | object | Y | 聚合计数+失败时刻 `{connect_ok:int,connect_fail:int,tx_ok:int,tx_fail:int,tx_bytes_total:int,connect_fail_ts:int[],tx_fail_ts:int[]}` |
+| `d.data.gnss_attempts` | array | Y | 元素 `{open_ts,method,success,ttff_s}` |
 | `d.data.charging_sessions` | array | Y | 元素 `{start_ts,end_ts}` |
 | `d.data.watchdog_triggers` | array | Y | 元素 `{ts,reason}` |
-| `d.data.reset_causes` | array | Y | 元素 `{ts,reset_cause}` |
 | `d.data.device_reboots` | array | Y | 元素 `{ts,total_reboots}` |
-| `d.data.vehicle_events` | array | Y | 元素 `{kind,...,ts}` |
+| `d.data.vehicle_events` | array | Y | 轻量车辆事件：`vehicle_state` 含 `old_state/new_state/ts`；`minor_disturbance/harsh_dynamics/impact_collision` 含 `lin_mag_mps2/ts` |
 
 ### 6.11 ACK（命令成功/失败回执）
 

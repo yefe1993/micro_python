@@ -185,7 +185,9 @@ class TripleWatchdog:
                     try:
                         from service.cycle_log_service import record_watchdog_trigger
 
-                        record_watchdog_trigger(reason="L1_main_stuck")
+                        record_watchdog_trigger(
+                            reason="L1_main_stuck", module="triple_watchdog"
+                        )
                     except Exception:
                         pass
                     _safe_reset()

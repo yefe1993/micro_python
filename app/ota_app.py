@@ -14,6 +14,7 @@ from driver.power_manager import PowerManager
 from service.event_mesh import subscribe, publish_sync
 from service import rollback_service
 from service.device_info import get_device_id
+from service.cycle_log_service import record_power_event
 from usr.utils.timeutil import rtc_unix_ts
 from usr.utils.cbor_min import dumps as cbor_dumps
 
@@ -855,6 +856,14 @@ class OTAApp:
         ok_flag = [False]
         
         try:
+            record_power_event(
+                "ota_start",
+                {"url": str(url), "source": "ota_app_thread"},
+                module="ota_app",
+            )
+        except Exception:
+            pass
+        try:
             PowerManager.enable_auto_sleep(False)
         except Exception:
             pass
@@ -1048,6 +1057,14 @@ class OTAApp:
             if total == 0:
                 self._archive_fail(cleared, "error", "Download empty", ota_fp=ota_fp)
                 return
+            try:
+                record_power_event(
+                    "ota_download",
+                    {"bytes": int(total), "ok": 1},
+                    module="ota_app",
+                )
+            except Exception:
+                pass
             if _OTA_DEBUG:
                 print("[OTAApp] Archive downloaded, size: {} bytes".format(total))
             if total < MIN_ARCHIVE_SIZE:
@@ -1130,6 +1147,14 @@ class OTAApp:
                 return
 
             
+            try:
+                record_power_event(
+                    "ota_extract",
+                    {"ok": 1, "files": int(n)},
+                    module="ota_app",
+                )
+            except Exception:
+                pass
             self._report_status("ok", "Archive OK, reloading...")
             utime.sleep(2)
             global REQUEST_RELOAD_AFTER_OTA
@@ -1145,6 +1170,14 @@ class OTAApp:
 
         except Exception as e:
             print("[OTAApp] Archive OTA error:", e)
+            try:
+                record_power_event(
+                    "ota_error",
+                    {"stage": "upgrade", "err": str(type(e).__name__)},
+                    module="ota_app",
+                )
+            except Exception:
+                pass
             
             if cleared and rollback_service.has_rollback():
                 try:
@@ -1162,6 +1195,14 @@ class OTAApp:
 
     def _archive_fail(self, cleared, status, msg, ota_fp=None):
         """压缩包 OTA 失败：若需回滚则执行，并上报状态。调用后 caller 应 return。"""
+        try:
+            record_power_event(
+                "ota_error",
+                {"stage": "archive_fail", "status": status, "msg": str(msg)},
+                module="ota_app",
+            )
+        except Exception:
+            pass
         if cleared and rollback_service.has_rollback():
             try:
                 rollback_service.clean_failed_ota_artifacts()

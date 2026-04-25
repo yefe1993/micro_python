@@ -7,8 +7,6 @@ from service.event_mesh import subscribe, publish_async
 from usr.driver.mobile_detector import QMA6100P
 from usr.utils.logger import log_info, log_warn, log_error
 from usr.service.cycle_log_service import record_vehicle_event
-
-
 class ImuMotionService:
     """
     IMU 运动状态服务（可商用）：
@@ -386,12 +384,8 @@ class ImuMotionService:
         try:
             record_vehicle_event(
                 "harsh_dynamics",
-                {
-                    "event_level": self.EVENT_LEVEL_HARSH,
-                    "lin_mag_mps2": max_mag,
-                    "state": self._state,
-                    "ts_ms": now,
-                },
+                {"lin_mag_mps2": max_mag},
+                module="imu_motion_service",
             )
         except Exception:
             pass
@@ -514,12 +508,8 @@ class ImuMotionService:
         try:
             record_vehicle_event(
                 "impact_collision",
-                {
-                    "event_level": self.EVENT_LEVEL_IMPACT,
-                    "lin_mag_mps2": max_mag,
-                    "state": self._state,
-                    "ts_ms": now,
-                },
+                {"lin_mag_mps2": max_mag},
+                module="imu_motion_service",
             )
         except Exception:
             pass
@@ -644,12 +634,8 @@ class ImuMotionService:
         try:
             record_vehicle_event(
                 "minor_disturbance",
-                {
-                    "event_level": self.EVENT_LEVEL_MINOR,
-                    "lin_mag_mps2": max_mag,
-                    "state": self._state,
-                    "ts_ms": now,
-                },
+                {"lin_mag_mps2": max_mag},
+                module="imu_motion_service",
             )
         except Exception:
             pass

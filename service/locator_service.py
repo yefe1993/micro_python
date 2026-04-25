@@ -1,5 +1,6 @@
 from service.gnss import GNSS
 from service.event_mesh import subscribe
+from service.cycle_log_service import record_power_event
 from usr.utils.logger import log_info
 
 
@@ -25,9 +26,25 @@ class LocatorService:
         if msg:
             log_info("Enabling GNSS...")
             self.locator.start()
+            try:
+                record_power_event(
+                    "gnss_toggle",
+                    {"on": 1, "source": "gnssEnable"},
+                    module="locator_service",
+                )
+            except Exception:
+                pass
         else:
             log_info("Disabling GNSS...")
             self.locator.stop()
+            try:
+                record_power_event(
+                    "gnss_toggle",
+                    {"on": 0, "source": "gnssEnable"},
+                    module="locator_service",
+                )
+            except Exception:
+                pass
 
     def on_get_data(self, topic, msg):
         """

@@ -317,6 +317,7 @@ class PositioningApp:
                         now_uptime - self._fix_attempt_start,
                         False,
                         end_ts=self._rtc_now_ts(),
+                        module="positioning_app",
                     )
             except Exception:
                 pass
@@ -341,7 +342,9 @@ class PositioningApp:
         self._gnss_attempt_method = "loc_once"
         try:
             gnss_attempt_open(
-                self._gnss_attempt_method, open_ts=self._gnss_attempt_open_ts
+                self._gnss_attempt_method,
+                open_ts=self._gnss_attempt_open_ts,
+                module="positioning_app",
             )
         except Exception:
             pass
@@ -379,6 +382,7 @@ class PositioningApp:
                             now_uptime - self._fix_attempt_start,
                             False,
                             end_ts=self._rtc_now_ts(),
+                            module="positioning_app",
                         )
                 except Exception:
                     pass
@@ -483,6 +487,7 @@ class PositioningApp:
                     ttff_s,
                     False,
                     end_ts=end_ts,
+                    module="positioning_app",
                 )
         except Exception:
             pass
@@ -534,6 +539,7 @@ class PositioningApp:
                         gnss_attempt_open(
                             self._gnss_attempt_method,
                             open_ts=self._gnss_attempt_open_ts,
+                            module="positioning_app",
                         )
                 except Exception:
                     pass
@@ -563,6 +569,7 @@ class PositioningApp:
                             now - self._fix_attempt_start,
                             True,
                             end_ts=self._rtc_now_ts(),
+                            module="positioning_app",
                         )
                 except Exception:
                     pass
@@ -647,6 +654,7 @@ class PositioningApp:
                                 now - self._fix_attempt_start,
                                 False,
                                 end_ts=self._rtc_now_ts(),
+                                module="positioning_app",
                             )
                     except Exception:
                         pass

@@ -18,7 +18,7 @@ except Exception:
 from umqtt import MQTTClient
 from service.event_mesh import publish_sync
 from service.device_info import get_device_id
-from service.cycle_log_service import record_mqtt_connect_attempt
+from service.cycle_log_service import record_mqtt_connect_attempt, record_power_event
 from service.mode_constants import (
     MODE_REGISTRATION,
     MODE_NORMAL,
@@ -54,7 +54,7 @@ class MQTTClientApp:
         pub_topic=None,
         username=None,
         password=None,
-        keepalive=600,
+        keepalive=300,
     ):
         """
         初始化 MQTT 客户端
@@ -372,7 +372,9 @@ class MQTTClientApp:
                 pass
             
             try:
-                record_mqtt_connect_attempt(True, ts=attempt_ts)
+                record_mqtt_connect_attempt(
+                    True, ts=attempt_ts, module="mqtt_client"
+                )
             except Exception:
                 pass
             
@@ -412,7 +414,10 @@ class MQTTClientApp:
             
             try:
                 record_mqtt_connect_attempt(
-                    False, ts=attempt_ts, detail={"err": str(type(e).__name__)}
+                    False,
+                    ts=attempt_ts,
+                    detail={"err": str(type(e).__name__)},
+                    module="mqtt_client",
                 )
             except Exception:
                 pass
@@ -928,7 +933,7 @@ class MQTTClientApp:
                 "target_mode": MODE_NORMAL,
                 "same_mode_msg": "[MQTT] Mode find_car_off ignored (not in find_car)",
                 "enable_msg": "[MQTT] Disabling Find Car Mode -> normal",
-                "post_actions": [],
+                "post_actions": [("VehiclePolicy/ResyncHeartbeat", None)],
                 "ack_on_same_mode": True,
                 "same_mode_extra": {"already_off": 1},
                 "same_mode_check": lambda current: current != MODE_FIND_CAR,
@@ -979,6 +984,14 @@ class MQTTClientApp:
             ota_payload = body
         if ota_payload:
             publish_sync("OTA/Start", ota_payload)
+            try:
+                record_power_event(
+                    "ota_start",
+                    {"source": "mqtt_act", "ota_type": ota_payload.get("type", "unknown")},
+                    module="mqtt_client",
+                )
+            except Exception:
+                pass
             self._mqtt_ctrl_publish_ack("ota", cmd, val, ok=1, extra={"accepted": 1})
             return
         self._mqtt_ctrl_publish_error(
@@ -1176,15 +1189,53 @@ class MQTTClientApp:
         底层 MQTT 发布（不经业务队列与网络质检）。用于控制面 ack/err 及队列补发。
         :return: True 表示已发出；False 表示未连接或发送失败。
         """
+        try:
+            payload_len = len(payload) if payload is not None else 0
+        except Exception:
+            payload_len = 0
         if not self.connected:
+            try:
+                record_power_event(
+                    "mqtt_tx",
+                    {
+                        "ok": 0,
+                        "reason": "not_connected",
+                        "bytes": int(payload_len),
+                        "qos": int(qos),
+                    },
+                    module="mqtt_client",
+                )
+            except Exception:
+                pass
             return False
         try:
             
             self._client_publish(self.pub_topic, payload, qos=qos)
             self._touch_activity()
+            try:
+                record_power_event(
+                    "mqtt_tx",
+                    {"ok": 1, "bytes": int(payload_len), "qos": int(qos)},
+                    module="mqtt_client",
+                )
+            except Exception:
+                pass
             return True
         except Exception as e:
             log_error("MQTT publish error:", e)
+            try:
+                record_power_event(
+                    "mqtt_tx",
+                    {
+                        "ok": 0,
+                        "reason": str(type(e).__name__),
+                        "bytes": int(payload_len),
+                        "qos": int(qos),
+                    },
+                    module="mqtt_client",
+                )
+            except Exception:
+                pass
             self.connected = False
             return False
 

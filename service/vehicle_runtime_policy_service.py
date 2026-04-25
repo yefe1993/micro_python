@@ -1,6 +1,7 @@
 import utime
 
 from service.event_mesh import subscribe, publish_sync
+from service.mode_constants import MODE_FIND_CAR
 from usr.utils.logger import log_info, log_warn
 
 
@@ -11,6 +12,7 @@ class VehicleRuntimePolicyService:
     - driving 起步阶段快速触发定位
     - driving 稳态按 GNSS 速度自适应心跳
     - parked 后上报一次停车定位并拉长心跳
+    - 寻宠（find_car）模式不使用本服务的心跳覆盖，由 HeartbeatApp 使用固定短间隔
     """
 
     DEFAULT_CONFIG = {
@@ -41,6 +43,7 @@ class VehicleRuntimePolicyService:
 
         subscribe("VehicleState/Changed", self._on_vehicle_state_changed)
         subscribe("Vehicle/StateChanged", self._on_vehicle_state_changed)
+        subscribe("VehiclePolicy/ResyncHeartbeat", self._on_resync_heartbeat)
 
     @staticmethod
     def _safe_int(v, default_v):
@@ -152,6 +155,20 @@ class VehicleRuntimePolicyService:
         log_warn("[VehiclePolicy] parked loc_once failed, GNSS forced off")
         return False
 
+    def _on_resync_heartbeat(self, topic, msg):
+        """离开寻宠等场景后，按当前车辆状态重新应用心跳间隔。"""
+        self._last_interval_s = None
+        prev = self._state
+        try:
+            cur = publish_sync("VehicleState/Get", None)
+        except Exception:
+            cur = None
+        if not isinstance(cur, str):
+            cur = prev
+        self._state = None
+        self._apply_state_transition("_exit_find_car_", cur)
+        return True
+
     def _on_vehicle_state_changed(self, topic, msg):
         if not isinstance(msg, dict):
             return False
@@ -232,6 +249,16 @@ class VehicleRuntimePolicyService:
             self._set_hb_interval(iv, "driving_speed_{:.1f}".format(speed))
 
     def run_cycle(self):
+        try:
+            mode = publish_sync("System/GetMode")
+        except Exception:
+            mode = None
+        if mode == MODE_FIND_CAR:
+            if self._last_interval_s is not None:
+                self._clear_hb_interval_override("find_car")
+                self._last_interval_s = None
+            return
+
         self._poll_vehicle_state_if_due()
         if self._state == "driving":
             self._update_driving_interval_by_speed_if_due()
