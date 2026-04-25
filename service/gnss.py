@@ -82,6 +82,11 @@ class GNSS:
         )
         # 下一次 start() 时强制覆盖热温冷策略（一次性，由 PositioningApp 等在 HOT 超时后改 WARM）
         self._startup_mode_override = None
+        # 单行 RMC / GGA 时间窗：GGA 不抢占 RMC 决判，短窗口内聚合后优先 A，V 或超时再采信 GGA
+        self._nmea_pending = None
+        self._nmea_rmc_reject_ts = 0
+        self._nmea_rmc_reject_st = None
+        self._nmea_rmc_gga_window_ms = 300
 
         try:
             _event_subscribe("System/TimeSync", self._on_time_sync)
@@ -550,6 +555,32 @@ class GNSS:
                 return True
         return False
 
+    def _nmea_ms(self):
+        try:
+            return utime.ticks_ms()
+        except Exception:
+            return 0
+
+    def _nmea_ticks_elapsed(self, t0, ms):
+        if t0 == 0:
+            return True
+        try:
+            return utime.ticks_diff(self._nmea_ms(), t0) >= int(ms)
+        except Exception:
+            return True
+
+    def _nmea_reject_fresh_in_window(self):
+        if self._nmea_rmc_reject_st == "V" and not self._nmea_ticks_elapsed(
+            self._nmea_rmc_reject_ts, self._nmea_rmc_gga_window_ms
+        ):
+            return True
+        return False
+
+    def _nmea_clear_rmc_gga_defer(self):
+        self._nmea_pending = None
+        self._nmea_rmc_reject_ts = 0
+        self._nmea_rmc_reject_st = None
+
     def _split_nmea_lines(self, raw):
         """
         兼容性分行：避免依赖 splitlines()
@@ -646,8 +677,9 @@ class GNSS:
     def parse(self, raw):
         """
         解析 NMEA 语句并产出定位结果。
-        优先使用 RMC(A)；若 RMC 无效但 GGA 指示已定位，则使用 GGA 兜底，
-        以降低“有星但 RMC 短暂无效”导致的超时降级概率。
+        优先使用 RMC(A)。对「单行、非同一 burst」的 RMC/GGA 使用短窗口聚合：先挂起 GGA 决判，
+        若窗口内出现 RMC(A) 则采信 RMC；若先出现 RMC(V) 或窗口超时，再采信 GGA，避免 GGA
+        比 RMC 先到达时过早抢占。同一 raw 多行仍按行序一次性决判（同批观测量聚合）。
         GGA 单行到达时须从第 8 字段读 HDOP（_extract_sat_stats 仅扫 GSA/GSV，否则 HDOP 恒为无效）。
         :param raw: 原始串口数据
         :return: 解析后的定位数组 或 None
@@ -703,6 +735,8 @@ class GNSS:
 
         rmc_prefixes = ("$GNRMC", "$GPRMC", "$GLRMC", "$BDRMC", "$GARMC")
         gga_prefixes = ("$GNGGA", "$GPGGA", "$BDGGA", "$GLGGA", "$GAGGA")
+        nmea_lines = self._split_nmea_lines(raw)
+        single_nmea = len(nmea_lines) == 1
 
         rmc_status = None
         rmc_seen = False
@@ -713,7 +747,7 @@ class GNSS:
         gga_found = False
         gga_hdop = None
 
-        for line in self._split_nmea_lines(raw):
+        for line in nmea_lines:
             if not line:
                 continue
 
@@ -724,12 +758,16 @@ class GNSS:
                 rmc_seen = True
                 rmc_status = parts[2]
                 if parts[2] != "A":
+                    self._nmea_rmc_reject_ts = self._nmea_ms()
+                    self._nmea_rmc_reject_st = (parts[2] or "?").strip()
                     continue
                 try:
+                    self._nmea_clear_rmc_gga_defer()
                     lat = _to_deg(parts[3], parts[4], True)
                     lng = _to_deg(parts[5], parts[6], False)
                     speed = float(parts[7]) * 1.852 if parts[7] else 0.0
                     speed = round(speed, 2)
+                    self._log.info("NMEA: 采用 RMC 有效位(A)，优先于 GGA 挂起/兜底")
                     return [
                         lat,
                         lng,
@@ -774,46 +812,121 @@ class GNSS:
                 except Exception:
                     gga_found = False
 
-        # RMC 无效时的兜底：GGA 已有效定位。单行 parse 时 HDOP 常不在 GSA/GSV 里（默认 99.9），须读 GGA 第 8 字段。
-        if gga_found:
+        def _gga_satisfied():
+            if not gga_found:
+                return None
             sv = max(int(sat_used or 0), int(gga_num_sv or 0))
             sv_ok = sv >= 3
-            eff_hdop = None
+            eff_h = None
             if gga_hdop is not None:
-                eff_hdop = float(gga_hdop)
+                eff_h = float(gga_hdop)
             elif isinstance(hdop, (int, float)) and 0 < float(hdop) < 99:
-                eff_hdop = float(hdop)
-            if eff_hdop is not None:
-                hdop_ok = eff_hdop <= 5.0
+                eff_h = float(hdop)
+            if eff_h is not None:
+                h_ok = eff_h <= 5.0
             else:
-                hdop_ok = (gga_fix_flag >= 2) or (sv >= 4)
-            if sv_ok and hdop_ok:
-                if eff_hdop is not None:
-                    out_hdop = eff_hdop
-                elif isinstance(hdop, (int, float)) and 0 < float(hdop) < 99:
-                    out_hdop = float(hdop)
-                else:
-                    out_hdop = 0.0
+                h_ok = (gga_fix_flag >= 2) or (sv >= 4)
+            if not (sv_ok and h_ok):
+                return None
+            if eff_h is not None:
+                ohd = eff_h
+            elif isinstance(hdop, (int, float)) and 0 < float(hdop) < 99:
+                ohd = float(hdop)
+            else:
+                ohd = 0.0
+            fq0 = fix_quality_out
+            if fq0 == GGA_Q_UNKNOWN or (
+                isinstance(gga_fix_flag, int) and gga_fix_flag > fq0
+            ):
+                fq0 = int(gga_fix_flag)
+            return [gga_lat, gga_lng, 0.0, sat_used, snr_avg, ohd, fq0]
+
+        res = _gga_satisfied()
+        if not single_nmea:
+            if res:
+                ohd0 = res[5]
                 self._log.info(
-                    "RMC invalid (status={}), fallback to GGA fix (fs={}, nsv={}, hdop={})".format(
-                        rmc_status, gga_fix_flag, gga_num_sv, out_hdop
+                    "NMEA(多行同批): 聚合决判, GGA 定位 RMC={} fs={} nsv={} hdop={}".format(
+                        rmc_status, gga_fix_flag, gga_num_sv, ohd0
                     )
                 )
-                fq = fix_quality_out
-                if fq == GGA_Q_UNKNOWN or (
-                    isinstance(gga_fix_flag, int) and gga_fix_flag > fq
-                ):
-                    fq = int(gga_fix_flag)
-                return [gga_lat, gga_lng, 0.0, sat_used, snr_avg, out_hdop, fq]
+                self._nmea_clear_rmc_gga_defer()
+                return res
+            if rmc_seen and rmc_status != "A":
+                pass
+            return None
+
+        # —— 单行入参：时间窗 + 跨句决判，避免 GGA 早于 RMC(V) 时过早输出 ——
+        if rmc_seen and rmc_status != "A" and self._nmea_pending:
+            out = self._nmea_pending["res"]
+            st = rmc_status if rmc_status is not None else "?"
+            self._log.info(
+                "NMEA(窗内): 本行 RMC={}, 采用先前挂起 GGA 定位(RMC 非 A) lat≈{:.5f}".format(
+                    st, float(out[0])
+                )
+            )
+            self._nmea_clear_rmc_gga_defer()
+            return out
+
+        if self._nmea_pending and not rmc_seen:
+            pt = self._nmea_pending.get("t", 0)
+            if self._nmea_ticks_elapsed(pt, self._nmea_rmc_gga_window_ms):
+                if gga_found and res:
+                    self._log.info(
+                        "NMEA(窗内): 挂起已超时(>{}ms), 以本行新 GGA 为准 fs={} nsv={}".format(
+                            self._nmea_rmc_gga_window_ms,
+                            gga_fix_flag,
+                            gga_num_sv,
+                        )
+                    )
+                    self._nmea_clear_rmc_gga_defer()
+                    return res
+                out = self._nmea_pending["res"]
+                self._nmea_clear_rmc_gga_defer()
+                self._log.info(
+                    "NMEA(窗内): 挂起 GGA 超时(>{}ms), 采用挂起结果".format(
+                        self._nmea_rmc_gga_window_ms
+                    )
+                )
+                return out
+
+        if gga_found and res:
+            if self._nmea_reject_fresh_in_window():
+                ohd0 = res[5]
+                self._log.info(
+                    "NMEA(窗内): 本窗口内先见 RMC=V, GGA 可立即采信, fs={} nsv={} hdop={}".format(
+                        gga_fix_flag, gga_num_sv, ohd0
+                    )
+                )
+                self._nmea_rmc_reject_st = None
+                self._nmea_rmc_reject_ts = 0
+                return res
+            self._nmea_pending = {"t": self._nmea_ms(), "res": res}
+            ohd0 = res[5]
+            self._log.info(
+                "NMEA(窗内): GGA 已可定位, 暂挂起 {}ms 等 RMC(A) 或 RMC(V) 采用/超时, fs={} nsv={} hdop={}".format(
+                    self._nmea_rmc_gga_window_ms,
+                    gga_fix_flag,
+                    gga_num_sv,
+                    ohd0,
+                )
+            )
+            return None
+
+        if self._nmea_pending and self._nmea_ticks_elapsed(
+            self._nmea_pending.get("t", 0), self._nmea_rmc_gga_window_ms
+        ):
+            out = self._nmea_pending["res"]
+            self._nmea_clear_rmc_gga_defer()
+            self._log.info(
+                "NMEA(窗内): 本句非 GGA, 挂起超时(>{}ms) 故输出挂起 GGA 结果".format(
+                    self._nmea_rmc_gga_window_ms
+                )
+            )
+            return out
 
         if rmc_seen and rmc_status != "A":
-            # self._log.info(
-            #     "RMC not valid (status={}), sat_used={}, snr_avg={}, hdop={}, gga_fs={}, gga_nsv={}".format(
-            #         rmc_status, sat_used, snr_avg, hdop, gga_fix_flag, gga_num_sv
-            #     )
-            # )
             pass
-
         return None
 
     def start(self):
@@ -822,6 +935,7 @@ class GNSS:
         """
         self.data = None
         self._rx_buffer = ""
+        self._nmea_clear_rmc_gga_defer()
 
         self._evaluate_startup_mode()
         try:
