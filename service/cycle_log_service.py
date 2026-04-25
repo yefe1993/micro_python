@@ -15,6 +15,7 @@
 import uos
 import ujson
 import utime
+import gc
 
 try:
     import _thread as _thread_mod
@@ -34,6 +35,7 @@ from usr.utils.cbor_min import dumps as cbor_dumps, loads as cbor_loads
 
 QUEUE_PATH = "/usr/.cycle_log_queue.cbor"
 STATE_PATH = "/usr/.cycle_log_state.cbor"
+JOURNAL_PATH = "/usr/.cycle_log_journal.jsonl"
 QUEUE_PATH_LEGACY = "/usr/.cycle_log_queue.json"
 STATE_PATH_LEGACY = "/usr/.cycle_log_state.json"
 
@@ -66,7 +68,11 @@ def _atomic_save_cbor(path, obj):
     """
     try:
         _safe_mkdir_usr()
-        payload = cbor_dumps(obj)
+        try:
+            payload = cbor_dumps(obj)
+        except MemoryError:
+            gc.collect()
+            payload = cbor_dumps(obj)
         tmp = path + ".tmp"
         bak = path + ".bak"
         with open(tmp, "wb") as f:
@@ -110,6 +116,67 @@ def _atomic_save_cbor(path, obj):
 
 def _atomic_clear_queue():
     _atomic_save_cbor(QUEUE_PATH, [])
+    try:
+        uos.remove(JOURNAL_PATH)
+    except Exception:
+        pass
+
+
+def _append_journal_event(event):
+    try:
+        _safe_mkdir_usr()
+        with open(JOURNAL_PATH, "a") as f:
+            f.write(ujson.dumps(event))
+            f.write("\n")
+        return True
+    except Exception:
+        return False
+
+
+def _load_journal_events():
+    out = []
+    try:
+        with open(JOURNAL_PATH, "r") as f:
+            raw = f.read()
+        if not raw:
+            return out
+        lines = raw.split("\n")
+        for line in lines:
+            if not line:
+                continue
+            try:
+                ev = ujson.loads(line)
+                if isinstance(ev, dict):
+                    out.append(ev)
+            except Exception:
+                pass
+    except Exception:
+        return out
+    return out
+
+
+def _compact_journal_if_needed(base_items):
+    """
+    增量持久化：journal 达到一定规模后再合并到 CBOR 主文件，降低每次写入开销与内存峰值。
+    """
+    try:
+        st = uos.stat(JOURNAL_PATH)
+        sz = int(st[6]) if isinstance(st, tuple) and len(st) > 6 else 0
+    except Exception:
+        sz = 0
+    if sz <= 16 * 1024:
+        return
+    items = base_items if isinstance(base_items, list) else []
+    j = _load_journal_events()
+    if j:
+        items.extend(j)
+    if len(items) > MAX_EVENTS:
+        items = items[-MAX_EVENTS:]
+    _atomic_save_cbor(QUEUE_PATH, items)
+    try:
+        uos.remove(JOURNAL_PATH)
+    except Exception:
+        pass
 
 
 def _load_queue():
@@ -123,14 +190,28 @@ def _load_queue():
 
     try:
         uos.stat(QUEUE_PATH)
-        return _read_list_cbor(QUEUE_PATH)
+        items = _read_list_cbor(QUEUE_PATH)
+        j = _load_journal_events()
+        if j:
+            items.extend(j)
+            if len(items) > MAX_EVENTS:
+                items = items[-MAX_EVENTS:]
+            _compact_journal_if_needed(items)
+        return items
     except Exception:
         pass
     try:
         bak = QUEUE_PATH + ".bak"
         uos.stat(bak)
         uos.rename(bak, QUEUE_PATH)
-        return _read_list_cbor(QUEUE_PATH)
+        items = _read_list_cbor(QUEUE_PATH)
+        j = _load_journal_events()
+        if j:
+            items.extend(j)
+            if len(items) > MAX_EVENTS:
+                items = items[-MAX_EVENTS:]
+            _compact_journal_if_needed(items)
+        return items
     except Exception:
         pass
     try:
@@ -223,11 +304,21 @@ def _enqueue_event(event):
     if lock is not None:
         lock.acquire()
     try:
+        gc.collect()
+        if _append_journal_event(event):
+            return
+        # journal 失败时回退旧路径，保证数据尽力保存
         items = _load_queue()
         items.append(event)
         if len(items) > MAX_EVENTS:
             items = items[-MAX_EVENTS:]
-        _atomic_save_cbor(QUEUE_PATH, items)
+        try:
+            _atomic_save_cbor(QUEUE_PATH, items)
+        except MemoryError:
+            gc.collect()
+            if len(items) > 32:
+                items = items[-32:]
+            _atomic_save_cbor(QUEUE_PATH, items)
     except Exception as e:
         log_error("[CycleLog] enqueue failed:", e)
     finally:
@@ -822,6 +913,10 @@ def report_and_clear_cycle_logs(mqtt_app, token=None, max_events=None):
         
         remain = items[len(items_to_send) :]
         _atomic_save_cbor(QUEUE_PATH, remain)
+        try:
+            uos.remove(JOURNAL_PATH)
+        except Exception:
+            pass
         return {
             "ok": 1,
             "reported": len(items_to_send),

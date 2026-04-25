@@ -20,7 +20,8 @@ from service.gnss_fix_profile_service import GnssFixProfileService
 from service.vehicle_runtime_policy_service import VehicleRuntimePolicyService
 from app.heartbeat_app import HeartbeatApp
 from service.triple_watchdog import TripleWatchdog, default_mqtt_idle_seconds
-from service.report_queue import report_queue_flush
+from service.report_queue import report_queue_flush_nonblocking
+from service.boot_guard import boot_guard_on_boot, in_protection_mode
 from service.ota_lifecycle import (
     apply_boot_auto_sleep_policy,
     init_ota_app_safely,
@@ -111,9 +112,17 @@ def main():
 
     post_ota_startup_maintenance(rollback_service)
 
+    boot_guard_on_boot()
+
     log_info("Vehicle tracker ready. Waiting for events...")
 
     last_tick_print = utime.time()
+    _last_pos_ts = 0
+    _last_bat_ts = 0
+    _last_motion_ts = 0
+    _last_policy_ts = 0
+    _last_hb_ts = 0
+    _last_flush_ts = 0
 
     if _ota_reload_lock_pending:
         release_ota_reload_lock_after_boot()
@@ -125,25 +134,62 @@ def main():
             if try_inplace_ota_reload_in_loop(wd, mqtt_client):
                 return
 
-            _t = utime.ticks_ms()
-            app.run_cycle()
-            _log_slow_stage("PositioningApp.run_cycle", _t)
+            now_s = utime.time()
+            protect_mode = in_protection_mode()
+            if protect_mode:
+                pos_iv = 10
+                bat_iv = 10
+                motion_iv = 5
+                policy_iv = 10
+                hb_iv = 30
+                flush_iv = 10
+            else:
+                pos_iv = 0
+                bat_iv = 0
+                motion_iv = 0
+                policy_iv = 0
+                hb_iv = 0
+                flush_iv = 0
 
-            _t = utime.ticks_ms()
-            bat_app.run_cycle()
-            _log_slow_stage("BatteryApp.run_cycle", _t)
+            if pos_iv == 0 or (now_s - _last_pos_ts) >= pos_iv:
+                _t = utime.ticks_ms()
+                try:
+                    wd.mark_busy(120, reason="positioning_cycle")
+                except Exception:
+                    pass
+                try:
+                    app.run_cycle()
+                finally:
+                    try:
+                        wd.clear_busy()
+                    except Exception:
+                        pass
+                _last_pos_ts = now_s
+                _log_slow_stage("PositioningApp.run_cycle", _t)
 
-            _t = utime.ticks_ms()
-            vehicle_motion_app.run_cycle()
-            _log_slow_stage("VehicleMotionApp.run_cycle", _t)
+            if bat_iv == 0 or (now_s - _last_bat_ts) >= bat_iv:
+                _t = utime.ticks_ms()
+                bat_app.run_cycle()
+                _last_bat_ts = now_s
+                _log_slow_stage("BatteryApp.run_cycle", _t)
 
-            _t = utime.ticks_ms()
-            vehicle_policy_service.run_cycle()
-            _log_slow_stage("VehicleRuntimePolicyService.run_cycle", _t)
+            if motion_iv == 0 or (now_s - _last_motion_ts) >= motion_iv:
+                _t = utime.ticks_ms()
+                vehicle_motion_app.run_cycle()
+                _last_motion_ts = now_s
+                _log_slow_stage("VehicleMotionApp.run_cycle", _t)
 
-            _t = utime.ticks_ms()
-            hb_app.run_cycle()
-            _log_slow_stage("HeartbeatApp.run_cycle", _t)
+            if policy_iv == 0 or (now_s - _last_policy_ts) >= policy_iv:
+                _t = utime.ticks_ms()
+                vehicle_policy_service.run_cycle()
+                _last_policy_ts = now_s
+                _log_slow_stage("VehicleRuntimePolicyService.run_cycle", _t)
+
+            if hb_iv == 0 or (now_s - _last_hb_ts) >= hb_iv:
+                _t = utime.ticks_ms()
+                hb_app.run_cycle()
+                _last_hb_ts = now_s
+                _log_slow_stage("HeartbeatApp.run_cycle", _t)
 
             if mqtt_client and not mqtt_client.connected:
                 try:
@@ -169,9 +215,11 @@ def main():
 
             if mqtt_client and mqtt_client.connected:
                 try:
-                    _t = utime.ticks_ms()
-                    report_queue_flush(mqtt_client)
-                    _log_slow_stage("report_queue_flush", _t)
+                    if flush_iv == 0 or (now_s - _last_flush_ts) >= flush_iv:
+                        _t = utime.ticks_ms()
+                        report_queue_flush_nonblocking(mqtt_client)
+                        _last_flush_ts = now_s
+                        _log_slow_stage("report_queue_flush_nonblocking", _t)
                 except Exception:
                     pass
 
@@ -189,6 +237,8 @@ def main():
                 loop_sleep_ms = 500
             if loop_sleep_ms < 50:
                 loop_sleep_ms = 50
+            if protect_mode and loop_sleep_ms < 500:
+                loop_sleep_ms = 500
             utime.sleep_ms(loop_sleep_ms)
             _log_slow_stage("main_loop(total-no-sleep)", _loop_start_ms, warn_ms=15000)
 
