@@ -131,7 +131,7 @@ class ModeService:
                 self._persist(msg)
             
             try:
-                record_mode_switch(msg)
+                record_mode_switch(msg, module="mode_service")
             except Exception:
                 pass
         return self._mode

@@ -9,6 +9,7 @@
 - 队列与状态使用 CBOR 二进制文件：/usr/.cycle_log_queue.cbor、/usr/.cycle_log_state.cbor
 - 首次启动若仅有旧版 .json 文件则自动迁移并删除旧文件
 - 写入采用 tmp + bak + rename + 兜底覆盖，尽量避免掉电半截文件
+- 上报 `data.vehicle_events` 仅含车辆业务状态机切换（`kind=vehicle_state`）；功耗等不再写入周期队列
 """
 
 import uos
@@ -39,6 +40,7 @@ STATE_PATH_LEGACY = "/usr/.cycle_log_state.json"
 
 
 MAX_EVENTS = 1500
+DEFAULT_MODULE = "unknown"
 
 
 if _thread_mod is not None:
@@ -153,8 +155,10 @@ def _load_state():
     default_state = {
         "pending_charge_start_ts": None,
         "pending_charge_end_ts": None,
+        "pending_charge_module": None,
         "pending_gnss_open_ts": None,
         "pending_gnss_method": None,
+        "pending_gnss_module": None,
         "reboot_total": 0,
         "watchdog_trigger_total": 0,
         "last_reset_cause": None,
@@ -234,28 +238,49 @@ def _enqueue_event(event):
                 pass
 
 
-def record_mode_switch(mode_str, ts=None):
+def _normalize_module(module):
+    if not isinstance(module, str):
+        return DEFAULT_MODULE
+    m = module.strip()
+    return m if m else DEFAULT_MODULE
+
+
+def record_mode_switch(mode_str, ts=None, module=None):
     if not isinstance(mode_str, str) or not mode_str:
         return
     if ts is None:
         ts = rtc_unix_ts_int()
-    _enqueue_event({"etype": "mode_switch", "ts": int(ts), "data": {"mode": mode_str}})
+    _enqueue_event(
+        {
+            "etype": "mode_switch",
+            "ts": int(ts),
+            "module": _normalize_module(module),
+            "data": {"mode": mode_str},
+        }
+    )
 
 
-def record_mqtt_connect_attempt(ok, ts=None, detail=None):
+def record_mqtt_connect_attempt(ok, ts=None, detail=None, module=None):
     if ts is None:
         ts = rtc_unix_ts_int()
     try:
         ok_i = 1 if ok else 0
     except Exception:
         ok_i = 0
-    data = {"ok": ok_i}
+    data = {"ok": ok_i, "event": "connect"}
     if isinstance(detail, dict) and detail:
         data["detail"] = detail
-    _enqueue_event({"etype": "mqtt_connect_attempt", "ts": int(ts), "data": data})
+    _enqueue_event(
+        {
+            "etype": "mqtt_connect_attempt",
+            "ts": int(ts),
+            "module": _normalize_module(module),
+            "data": data,
+        }
+    )
 
 
-def record_gnss_attempt(open_ts, method, ttff_s, success, end_ts=None):
+def record_gnss_attempt(open_ts, method, ttff_s, success, end_ts=None, module=None):
     if open_ts is None:
         open_ts = rtc_unix_ts_int()
     if end_ts is None:
@@ -277,7 +302,14 @@ def record_gnss_attempt(open_ts, method, ttff_s, success, end_ts=None):
         "end_ts": int(end_ts),
         "ttff_s": ttff_f,
     }
-    _enqueue_event({"etype": "gnss_attempt", "ts": int(open_ts), "data": data})
+    _enqueue_event(
+        {
+            "etype": "gnss_attempt",
+            "ts": int(open_ts),
+            "module": _normalize_module(module),
+            "data": data,
+        }
+    )
 
     
     try:
@@ -294,7 +326,7 @@ def record_gnss_attempt(open_ts, method, ttff_s, success, end_ts=None):
         pass
 
 
-def gnss_attempt_open(method, open_ts=None):
+def gnss_attempt_open(method, open_ts=None, module=None):
     """
     GNSS 尝试开启：先把 pending 写入状态文件，确保断电不丢“开启次数/时间戳”。
     """
@@ -306,21 +338,23 @@ def gnss_attempt_open(method, open_ts=None):
         st = _load_state()
         st["pending_gnss_method"] = method
         st["pending_gnss_open_ts"] = int(open_ts)
+        st["pending_gnss_module"] = _normalize_module(module)
         _atomic_save_cbor(STATE_PATH, st)
     except Exception:
         pass
 
 
-def record_charging_start(ts=None):
+def record_charging_start(ts=None, module=None):
     if ts is None:
         ts = rtc_unix_ts_int()
     st = _load_state()
     st["pending_charge_start_ts"] = int(ts)
     st["pending_charge_end_ts"] = None
+    st["pending_charge_module"] = _normalize_module(module)
     _atomic_save_cbor(STATE_PATH, st)
 
 
-def record_charging_end(ts=None):
+def record_charging_end(ts=None, module=None):
     if ts is None:
         ts = rtc_unix_ts_int()
     st = _load_state()
@@ -338,6 +372,7 @@ def record_charging_end(ts=None):
 
     
     st["pending_charge_end_ts"] = end_ts
+    mod = _normalize_module(module or st.get("pending_charge_module"))
     _atomic_save_cbor(STATE_PATH, st)
 
     
@@ -345,6 +380,7 @@ def record_charging_end(ts=None):
         {
             "etype": "charging_session",
             "ts": end_ts,
+            "module": mod,
             "data": {"start_ts": int(start_ts), "end_ts": end_ts},
         }
     )
@@ -352,21 +388,28 @@ def record_charging_end(ts=None):
     
     st["pending_charge_start_ts"] = None
     st["pending_charge_end_ts"] = None
+    st["pending_charge_module"] = None
     _atomic_save_cbor(STATE_PATH, st)
 
 
-def record_vehicle_event(kind, data=None, ts=None):
+def record_vehicle_event(kind, data=None, ts=None, module=None):
     """
-    车辆运动/工况/业务状态等事件写入周期日志。
-    :param kind: 事件类别，如 motion_change、harsh_dynamics、vehicle_state
+    轻量记录车辆相关事件到周期日志队列。
+    :param kind: 支持 "vehicle_state"/"minor_disturbance"/"harsh_dynamics"/"impact_collision"
     :param data: 可选详情（须可被 CBOR 序列化）；会过滤 ts_ms/reason/event_level 字段，
                  且 lin_mag_mps2 统一保留两位小数
     :param ts: Unix 秒时间戳，默认当前 RTC
     """
+    allowed_kinds = (
+        "vehicle_state",
+        "minor_disturbance",
+        "harsh_dynamics",
+        "impact_collision",
+    )
+    if not isinstance(kind, str) or kind not in allowed_kinds:
+        return
     if ts is None:
         ts = rtc_unix_ts_int()
-    if not isinstance(kind, str) or not kind:
-        return
     body = {"kind": kind}
     if isinstance(data, dict) and data:
         for k, v in data.items():
@@ -378,10 +421,54 @@ def record_vehicle_event(kind, data=None, ts=None):
                 except Exception:
                     pass
             body[k] = v
-    _enqueue_event({"etype": "vehicle_event", "ts": int(ts), "data": body})
+    _enqueue_event(
+        {
+            "etype": "vehicle_event",
+            "ts": int(ts),
+            "module": _normalize_module(module),
+            "data": body,
+        }
+    )
 
 
-def record_watchdog_trigger(reason=None, ts=None):
+def record_power_event(kind, data=None, ts=None, module=None):
+    """
+    兼容旧调用点：
+    - MQTT 报文发送归档到 mqtt_connect_attempts
+    - 其它 power_* 事件忽略
+    """
+    if not isinstance(kind, str) or not kind:
+        return
+    k = str(kind).strip().lower()
+    if not k:
+        return
+    if not k.startswith("power_"):
+        k = "power_" + k
+    if k != "power_mqtt_tx":
+        return
+    if ts is None:
+        ts = rtc_unix_ts_int()
+    d = data if isinstance(data, dict) else {}
+    if k == "power_mqtt_tx":
+        ok_v = 1 if int(d.get("ok", 0) or 0) == 1 else 0
+        _enqueue_event(
+            {
+                "etype": "mqtt_connect_attempt",
+                "ts": int(ts),
+                "module": _normalize_module(module),
+                "data": {
+                    "ok": ok_v,
+                    "event": "tx",
+                    "bytes": d.get("bytes", None),
+                    "reason": d.get("reason", None),
+                },
+            }
+        )
+        return
+    return
+
+
+def record_watchdog_trigger(reason=None, ts=None, module=None):
     if ts is None:
         ts = rtc_unix_ts_int()
     st = _load_state()
@@ -390,7 +477,14 @@ def record_watchdog_trigger(reason=None, ts=None):
     data = {}
     if isinstance(reason, str) and reason:
         data["reason"] = reason
-    _enqueue_event({"etype": "watchdog_trigger", "ts": int(ts), "data": data})
+    _enqueue_event(
+        {
+            "etype": "watchdog_trigger",
+            "ts": int(ts),
+            "module": _normalize_module(module),
+            "data": data,
+        }
+    )
 
 
 def _get_reset_cause_snapshot():
@@ -428,40 +522,17 @@ def _get_reset_cause_snapshot():
     return out
 
 
-def record_reset_cause(ts=None, detail=None):
+def record_reset_cause(ts=None, detail=None, module=None):
     """
     开机记录复位原因：用于区分 WDT vs 掉电/上电 vs 软件复位等。
     """
-    if ts is None:
-        ts = rtc_unix_ts_int()
-    data = {}
-    snap = _get_reset_cause_snapshot()
-    if isinstance(snap, dict) and snap:
-        data["reset_cause"] = snap
-    if isinstance(detail, dict) and detail:
-        data["detail"] = detail
-    if not data:
-        return
-    
-    try:
-        st = _load_state()
-        st["last_reset_cause"] = data.get("reset_cause")
-        _atomic_save_cbor(STATE_PATH, st)
-    except Exception:
-        pass
-    _enqueue_event({"etype": "reset_cause", "ts": int(ts), "data": data})
+    return
 
 
 def on_boot(ts=None):
     if ts is None:
         ts = rtc_unix_ts_int()
     st = _load_state()
-
-    
-    try:
-        record_reset_cause(ts=ts)
-    except Exception:
-        pass
 
     
     try:
@@ -474,11 +545,13 @@ def on_boot(ts=None):
                 {
                     "etype": "charging_session",
                     "ts": pending_end_ts,
+                    "module": _normalize_module(st.get("pending_charge_module")),
                     "data": {"start_ts": pending_start_ts, "end_ts": pending_end_ts},
                 }
             )
             st["pending_charge_start_ts"] = None
             st["pending_charge_end_ts"] = None
+            st["pending_charge_module"] = None
             _atomic_save_cbor(STATE_PATH, st)
     except Exception:
         pass
@@ -497,10 +570,12 @@ def on_boot(ts=None):
                 ttff_s,
                 False,
                 end_ts=ts,
+                module=st.get("pending_gnss_module"),
             )
             
             st["pending_gnss_open_ts"] = None
             st["pending_gnss_method"] = None
+            st["pending_gnss_module"] = None
     except Exception:
         pass
 
@@ -511,6 +586,7 @@ def on_boot(ts=None):
         {
             "etype": "device_reboot",
             "ts": int(ts),
+            "module": "cycle_log_service",
             "data": {"total_reboots": int(reboot_total)},
         }
     )
@@ -522,11 +598,18 @@ def _aggregate_for_payload(items):
     """
     out = {
         "mode_switches": [],
-        "mqtt_connect_attempts": [],
+        "mqtt_connect_attempts": {
+            "connect_ok": 0,
+            "connect_fail": 0,
+            "tx_ok": 0,
+            "tx_fail": 0,
+            "tx_bytes_total": 0,
+            "connect_fail_ts": [],
+            "tx_fail_ts": [],
+        },
         "gnss_attempts": [],
         "charging_sessions": [],
         "watchdog_triggers": [],
-        "reset_causes": [],
         "device_reboots": [],
         "vehicle_events": [],
     }
@@ -545,19 +628,52 @@ def _aggregate_for_payload(items):
                 out["mode_switches"].append({"ts": ts, "mode": data.get("mode")})
         elif etype == "mqtt_connect_attempt":
             if isinstance(data, dict):
-                out["mqtt_connect_attempts"].append({"ts": ts, "ok": data.get("ok", 0)})
+                try:
+                    ok_v = 1 if int(data.get("ok", 0) or 0) == 1 else 0
+                except Exception:
+                    ok_v = 0
+                ev_name = data.get("event", "connect")
+                if ev_name == "tx":
+                    if ok_v == 1:
+                        out["mqtt_connect_attempts"]["tx_ok"] = (
+                            int(out["mqtt_connect_attempts"].get("tx_ok", 0)) + 1
+                        )
+                    else:
+                        out["mqtt_connect_attempts"]["tx_fail"] = (
+                            int(out["mqtt_connect_attempts"].get("tx_fail", 0)) + 1
+                        )
+                        out["mqtt_connect_attempts"]["tx_fail_ts"].append(ts)
+                    try:
+                        b = int(data.get("bytes", 0) or 0)
+                    except Exception:
+                        b = 0
+                    if b > 0:
+                        out["mqtt_connect_attempts"]["tx_bytes_total"] = (
+                            int(out["mqtt_connect_attempts"].get("tx_bytes_total", 0))
+                            + b
+                        )
+                else:
+                    if ok_v == 1:
+                        out["mqtt_connect_attempts"]["connect_ok"] = (
+                            int(out["mqtt_connect_attempts"].get("connect_ok", 0)) + 1
+                        )
+                    else:
+                        out["mqtt_connect_attempts"]["connect_fail"] = (
+                            int(out["mqtt_connect_attempts"].get("connect_fail", 0)) + 1
+                        )
+                        out["mqtt_connect_attempts"]["connect_fail_ts"].append(ts)
         elif etype == "gnss_attempt":
             if isinstance(data, dict):
                 
-                out["gnss_attempts"].append(
-                    {
-                        "open_ts": int(data.get("open_ts", ts)),
-                        "end_ts": int(data.get("end_ts", ts)),
-                        "method": data.get("method", "unknown"),
-                        "success": int(data.get("success", 0) or 0),
-                        "ttff_s": data.get("ttff_s", None),
-                    }
-                )
+                ga = {
+                    "open_ts": int(data.get("open_ts", ts)),
+                    "method": data.get("method", "unknown"),
+                    "success": int(data.get("success", 0) or 0),
+                    "ttff_s": data.get("ttff_s", None),
+                }
+                if data.get("on", None) is not None:
+                    ga["on"] = data.get("on")
+                out["gnss_attempts"].append(ga)
         elif etype == "charging_session":
             if isinstance(data, dict) and "start_ts" in data and "end_ts" in data:
                 out["charging_sessions"].append(
@@ -570,11 +686,6 @@ def _aggregate_for_payload(items):
             if isinstance(data, dict):
                 out["watchdog_triggers"].append(
                     {"ts": ts, "reason": data.get("reason", None)}
-                )
-        elif etype == "reset_cause":
-            if isinstance(data, dict):
-                out["reset_causes"].append(
-                    {"ts": ts, "reset_cause": data.get("reset_cause", None)}
                 )
         elif etype == "device_reboot":
             if isinstance(data, dict):
@@ -600,6 +711,43 @@ def _aggregate_for_payload(items):
                     except Exception:
                         pass
                 row["ts"] = ts
+                try:
+                    row.pop("module", None)
+                    row.pop("source", None)
+                    row.pop("state", None)
+                except Exception:
+                    pass
+                if row.get("kind") == "power_mqtt_tx":
+                    try:
+                        ok_v = 1 if int(row.get("ok", 0) or 0) == 1 else 0
+                    except Exception:
+                        ok_v = 0
+                    if ok_v == 1:
+                        out["mqtt_connect_attempts"]["tx_ok"] = (
+                            int(out["mqtt_connect_attempts"].get("tx_ok", 0)) + 1
+                        )
+                    else:
+                        out["mqtt_connect_attempts"]["tx_fail"] = (
+                            int(out["mqtt_connect_attempts"].get("tx_fail", 0)) + 1
+                        )
+                        out["mqtt_connect_attempts"]["tx_fail_ts"].append(ts)
+                    try:
+                        b = int(row.get("bytes", 0) or 0)
+                    except Exception:
+                        b = 0
+                    if b > 0:
+                        out["mqtt_connect_attempts"]["tx_bytes_total"] = (
+                            int(out["mqtt_connect_attempts"].get("tx_bytes_total", 0))
+                            + b
+                        )
+                    continue
+                if row.get("kind") not in (
+                    "vehicle_state",
+                    "minor_disturbance",
+                    "harsh_dynamics",
+                    "impact_collision",
+                ):
+                    continue
                 out["vehicle_events"].append(row)
     return out
 
@@ -649,32 +797,6 @@ def report_and_clear_cycle_logs(mqtt_app, token=None, max_events=None):
 
         agg = _aggregate_for_payload(items_to_send)
 
-        
-        summaries = {
-            "mode_switch_count": len(agg["mode_switches"]),
-            "mqtt_connect_attempt_count": len(agg["mqtt_connect_attempts"]),
-            "mqtt_connect_success_count": sum(
-                [
-                    1
-                    for x in agg["mqtt_connect_attempts"]
-                    if isinstance(x, dict) and x.get("ok") == 1
-                ]
-            ),
-            "gnss_attempt_count": len(agg["gnss_attempts"]),
-            "gnss_success_count": sum(
-                [
-                    1
-                    for x in agg["gnss_attempts"]
-                    if isinstance(x, dict) and x.get("success") == 1
-                ]
-            ),
-            "charging_session_count": len(agg["charging_sessions"]),
-            "watchdog_trigger_count": len(agg["watchdog_triggers"]),
-            "reset_cause_count": len(agg["reset_causes"]),
-            "device_reboot_count": len(agg["device_reboots"]),
-            "vehicle_event_count": len(agg["vehicle_events"]),
-        }
-
         payload_d = {
             "device_id": get_device_id(),
             "token": token,
@@ -682,7 +804,6 @@ def report_and_clear_cycle_logs(mqtt_app, token=None, max_events=None):
                 "reboot_total": pending_total_reboots,
                 "watchdog_trigger_total": pending_total_watchdog,
             },
-            "summaries": summaries,
             "data": agg,
         }
         payload = {"t": "cycle_log", "d": payload_d, "ts": rtc_unix_ts_int()}

@@ -85,17 +85,16 @@ class VehicleStateMachineService:
         publish_async("VehicleState/Changed", payload)
         publish_async("Vehicle/StateChanged", payload)
         if new_state in (self.STATE_DRIVING, self.STATE_STOPPED, self.STATE_PARKED):
-            state_label = "stop" if new_state == self.STATE_STOPPED else new_state
             try:
                 record_vehicle_event(
                     "vehicle_state",
                     {
-                        "state": state_label,
                         "old_state": old_state,
                         "new_state": new_state,
                         "reason": reason,
                         "ts_ms": self._last_change_ms,
                     },
+                    module="vehicle_state_machine_service",
                 )
             except Exception:
                 pass

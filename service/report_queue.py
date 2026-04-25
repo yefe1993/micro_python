@@ -4,6 +4,7 @@ import ujson
 from usr.utils.logger import log_debug, log_warn
 from usr.utils.timeutil import rtc_unix_ts_int
 from usr.utils.cbor_min import dumps as cbor_dumps, loads as cbor_loads
+from service.cycle_log_service import record_power_event
 
 QUEUE_PATH = "/usr/.data_report_queue.cbor"
 QUEUE_PATH_LEGACY = "/usr/.data_report_queue.json"
@@ -312,6 +313,14 @@ def _enqueue_only(wire):
     items = _normalize_queue(items, now_ts)
     _save_queue(items)
     try:
+        record_power_event(
+            "mqtt_queue_enqueue",
+            {"bytes": len(wire), "pending": len(items)},
+            module="report_queue",
+        )
+    except Exception:
+        pass
+    try:
         log_debug("[ReportQueue] enqueued, pending={}".format(len(items)))
     except Exception:
         pass
@@ -340,3 +349,12 @@ def report_queue_flush(mqtt_app):
         items.pop(0)
         sent += 1
     _save_queue(items)
+    try:
+        if sent > 0:
+            record_power_event(
+                "mqtt_queue_flush",
+                {"sent": int(sent), "remain": len(items), "batch": int(n)},
+                module="report_queue",
+            )
+    except Exception:
+        pass
