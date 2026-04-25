@@ -117,6 +117,8 @@ class MQTTClientApp:
         self._ctrl_token_max = 120  
         self._ctrl_token_seen = {}  
         self._last_net_precheck_warn_ts = 0
+        self._reconnect_in_progress = False
+        self._io_lock = _thread.allocate_lock()
         
         
         
@@ -144,6 +146,71 @@ class MQTTClientApp:
         self.client.set_callback(self._on_message)
         
         self.client.error_register_cb(self._on_error)
+
+    def _extract_os_errno(self, err):
+        try:
+            if hasattr(err, "args") and err.args and len(err.args) > 0:
+                v = err.args[0]
+                if isinstance(v, int):
+                    return v
+                if isinstance(v, str):
+                    try:
+                        return int(v)
+                    except Exception:
+                        return None
+        except Exception:
+            pass
+        return None
+
+    def _classify_mqtt_error(self, err, stage="unknown"):
+        code = self._extract_os_errno(err)
+        if code == 110:
+            cat = "tcp_timeout"
+            action = "retry_backoff"
+        elif code == 103:
+            cat = "conn_aborted"
+            action = "reconnect"
+        elif code == 104:
+            cat = "conn_reset"
+            action = "reconnect"
+        elif code == 111:
+            cat = "conn_refused"
+            action = "check_broker_or_network"
+        elif code == 113:
+            cat = "no_route"
+            action = "check_network_attach"
+        elif code == 118:
+            cat = "host_unreachable"
+            action = "check_dns_or_route"
+        elif code == 12:
+            cat = "no_memory"
+            action = "gc_and_retry"
+        elif code is None:
+            cat = "runtime_exception"
+            action = "inspect_error_text"
+        else:
+            cat = "errno_{}".format(code)
+            action = "retry"
+        return {
+            "stage": stage,
+            "errno": code,
+            "category": cat,
+            "action": action,
+            "etype": str(type(err).__name__),
+        }
+
+    def _log_mqtt_error(self, err, stage):
+        info = self._classify_mqtt_error(err, stage)
+        log_warn(
+            "[MQTT][Diag] stage={} errno={} cat={} action={} etype={}".format(
+                info.get("stage"),
+                info.get("errno"),
+                info.get("category"),
+                info.get("action"),
+                info.get("etype"),
+            )
+        )
+        return info
 
     def _touch_activity(self):
         self._last_activity_ts = utime.time()
@@ -357,9 +424,10 @@ class MQTTClientApp:
         """执行一次连接 + 订阅，成功返回 True，失败返回 False。"""
         attempt_ts = rtc_unix_ts()
         try:
+            self._io_lock.acquire()
             self.client.connect()
-            
             self._client_subscribe(self.sub_topic, qos=1)
+            self._io_lock.release()
             self.connected = True
             self._touch_activity()
             log_info("MQTT connected and subscribed to", self.sub_topic)
@@ -410,13 +478,18 @@ class MQTTClientApp:
                 log_warn("[MQTT] NTP sync error:", ntp_e)
             return True
         except Exception as e:
+            try:
+                self._io_lock.release()
+            except Exception:
+                pass
             log_error("MQTT connect error:", e)
+            diag = self._log_mqtt_error(e, "connect")
             
             try:
                 record_mqtt_connect_attempt(
                     False,
                     ts=attempt_ts,
-                    detail={"err": str(type(e).__name__)},
+                    detail=diag,
                     module="mqtt_client",
                 )
             except Exception:
@@ -635,6 +708,8 @@ class MQTTClientApp:
         """
         if self.connected:
             return
+        if self._reconnect_in_progress:
+            return
         now = utime.time()
         if now - self._last_reconnect_ts < self._reconnect_interval:
             return
@@ -643,12 +718,32 @@ class MQTTClientApp:
             self._log_precheck_skip()
             return
         self._last_reconnect_ts = now
-        log_info("[MQTT] Trying reconnect...")
-        if self._do_connect_and_subscribe():
-            self._touch_activity()
-            if not self._listen_started:
-                _thread.start_new_thread(self._listen, ())
-                self._listen_started = True
+        self._reconnect_in_progress = True
+        try:
+            _thread.start_new_thread(self._reconnect_worker, ())
+        except Exception:
+            self._reconnect_in_progress = False
+            log_warn("[MQTT] reconnect thread start failed, fallback sync")
+            log_info("[MQTT] Trying reconnect...")
+            if self._do_connect_and_subscribe():
+                self._touch_activity()
+                if not self._listen_started:
+                    _thread.start_new_thread(self._listen, ())
+                    self._listen_started = True
+
+    def _reconnect_worker(self):
+        """
+        后台重连线程：避免主循环被 connect 阻塞拖死。
+        """
+        try:
+            log_info("[MQTT] Trying reconnect...")
+            if self._do_connect_and_subscribe():
+                self._touch_activity()
+                if not self._listen_started:
+                    _thread.start_new_thread(self._listen, ())
+                    self._listen_started = True
+        finally:
+            self._reconnect_in_progress = False
 
     def stop(self):
         """
@@ -656,8 +751,14 @@ class MQTTClientApp:
         """
         self.connected = False
         try:
+            self._io_lock.acquire()
             self.client.disconnect()
+            self._io_lock.release()
         except:
+            try:
+                self._io_lock.release()
+            except Exception:
+                pass
             pass
 
     
@@ -1209,8 +1310,9 @@ class MQTTClientApp:
                 pass
             return False
         try:
-            
+            self._io_lock.acquire()
             self._client_publish(self.pub_topic, payload, qos=qos)
+            self._io_lock.release()
             self._touch_activity()
             try:
                 record_power_event(
@@ -1222,13 +1324,18 @@ class MQTTClientApp:
                 pass
             return True
         except Exception as e:
+            try:
+                self._io_lock.release()
+            except Exception:
+                pass
             log_error("MQTT publish error:", e)
+            diag = self._log_mqtt_error(e, "publish")
             try:
                 record_power_event(
                     "mqtt_tx",
                     {
                         "ok": 0,
-                        "reason": str(type(e).__name__),
+                        "reason": str(diag.get("category")),
                         "bytes": int(payload_len),
                         "qos": int(qos),
                     },
@@ -1326,6 +1433,7 @@ class MQTTClientApp:
                     log_warn(
                         "MQTT wait error (stop listen, will reconnect in main loop):", e
                     )
+                    self._log_mqtt_error(e, "wait_msg")
                     self.connected = False
                     try:
                         self.client.disconnect()
@@ -1336,6 +1444,7 @@ class MQTTClientApp:
                     log_warn(
                         "MQTT wait error (stop listen, will reconnect in main loop):", e
                     )
+                    self._log_mqtt_error(e, "wait_msg")
                     self.connected = False
                     try:
                         self.client.disconnect()

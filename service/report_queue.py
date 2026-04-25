@@ -1,5 +1,7 @@
 import uos
 import ujson
+import utime
+import _thread
 
 from usr.utils.logger import log_debug, log_warn
 from usr.utils.timeutil import rtc_unix_ts_int
@@ -14,6 +16,8 @@ RSRP_GOOD_MIN = -115
 CSQ_GOOD_MIN = 8
 
 _cached_quality_ok = None
+_flush_in_progress = False
+_flush_lock = _thread.allocate_lock()
 
 
 def _b64_to_bytes(s):
@@ -358,3 +362,49 @@ def report_queue_flush(mqtt_app):
             )
     except Exception:
         pass
+
+
+def _flush_worker(mqtt_app):
+    global _flush_in_progress
+    try:
+        report_queue_flush(mqtt_app)
+    finally:
+        try:
+            _flush_lock.acquire()
+            _flush_in_progress = False
+            _flush_lock.release()
+        except Exception:
+            _flush_in_progress = False
+
+
+def report_queue_flush_nonblocking(mqtt_app, min_interval_s=2):
+    """
+    非阻塞触发补发：主循环只负责发起，不等待网络发送完成。
+    """
+    global _flush_in_progress
+    if mqtt_app is None or not getattr(mqtt_app, "connected", False):
+        return
+    try:
+        now = utime.time()
+        last = getattr(report_queue_flush_nonblocking, "_last_start_ts", 0)
+        if now - int(last) < int(min_interval_s):
+            return
+    except Exception:
+        now = 0
+    try:
+        _flush_lock.acquire()
+        if _flush_in_progress:
+            _flush_lock.release()
+            return
+        _flush_in_progress = True
+        _flush_lock.release()
+    except Exception:
+        if _flush_in_progress:
+            return
+        _flush_in_progress = True
+    try:
+        _thread.start_new_thread(_flush_worker, (mqtt_app,))
+        report_queue_flush_nonblocking._last_start_ts = now
+    except Exception:
+        _flush_in_progress = False
+        report_queue_flush(mqtt_app)
