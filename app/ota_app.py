@@ -22,7 +22,7 @@ from usr.utils.cbor_min import dumps as cbor_dumps
 _WBITS_GZIP = 31
 
 
-APP_VERSION = "1.1.9"
+APP_VERSION = "1.1.1"
 
 
 BATTERY_THRESHOLD = 20

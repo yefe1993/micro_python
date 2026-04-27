@@ -40,6 +40,7 @@
 - `device_id`：设备标识（IMEI/SN）
 - `battery`：电量百分比（可能为 `null`）
 - `mode`：当前模式（如 `normal` / `power_saving` / `find_car` / `Registration Model`）
+- `vehicle_state`：非注册模式时带车辆状态（如 `driving` / `stopped` / `parked`）
 - `location`：非注册模式时带定位对象（可能为 `loc` 或 `cell` 结构）
 
 示例：
@@ -64,6 +65,8 @@
 `d` 字段：
 - `device_id`
 - `charging`：`1` 充电中，`0` 未充电
+- `battery`：电量百分比（仅 `charging=0` 的充电结束合并上报时携带）
+- `mv`：电压（仅 `charging=0` 的充电结束合并上报时携带）
 
 示例：
 ```json
@@ -71,7 +74,9 @@
   "t": "chg",
   "d": {
     "device_id": "866123456789012",
-    "charging": 1
+    "charging": 0,
+    "battery": 76,
+    "mv": 3920
   },
   "ts": 1710000060
 }
@@ -96,6 +101,8 @@
   "ts": 1710000120
 }
 ```
+
+说明：充电结束场景已改为合并到 `t=chg` 一条报文中，`t=bat` 不再作为“充电结束后的第二条必发报文”。
 
 ## 3.4 定位上报（`t=loc`）
 
@@ -455,6 +462,7 @@
 | `d.device_id` | string | Y | 设备唯一标识 |
 | `d.battery` | int/null | N | 电量百分比 |
 | `d.mode` | string | Y | 设备当前模式 |
+| `d.vehicle_state` | string | N | 非注册模式一般有值；注册模式不下发该字段 |
 | `d.location` | object/null | N | 非注册模式一般有值；可为 `loc` 或 `cell` 风格 |
 
 ### 6.3 `t=chg`（充电状态）
@@ -463,6 +471,8 @@
 |---|---|---|---|
 | `d.device_id` | string | Y | 设备唯一标识 |
 | `d.charging` | int | Y | `1` 充电中，`0` 未充电 |
+| `d.battery` | int | N | 仅 `charging=0`（充电结束合并上报）时出现 |
+| `d.mv` | int | N | 仅 `charging=0`（充电结束合并上报）时出现 |
 
 ### 6.4 `t=bat`（电池状态）
 

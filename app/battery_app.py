@@ -1,5 +1,4 @@
 import utime
-import ujson
 try:
     import uos
 except Exception:
@@ -20,8 +19,6 @@ class BatteryApp:
 
     def __init__(self, mqtt_client):
         self.mqtt = mqtt_client
-        
-        self._mqtt_report_enabled = False
         
         self._chg_report_enabled = True
 
@@ -95,7 +92,8 @@ class BatteryApp:
                     self._pending_chg_since_ts = 0
 
                     
-                    self._report_charging_change(current)
+                    if current:
+                        self._report_charging_change(True)
                     try:
                         if current:
                             record_charging_start(module="battery_app")
@@ -119,8 +117,8 @@ class BatteryApp:
             ):
                 self.waiting_for_stable = False
                 self.stable_start_time = 0
-                self._report_status_once()
-                log_info("[BatteryApp] Charge end stabilized, report one bat payload")
+                self._report_charge_end_merged()
+                log_info("[BatteryApp] Charge end stabilized, report one merged payload")
 
             
             try:
@@ -210,52 +208,16 @@ class BatteryApp:
         if self._chg_report_enabled and self.mqtt:
             self.mqtt.publish_telemetry(cbor_dumps(payload))
 
-    def _report_status(self):
+    def _report_charge_end_merged(self):
         """
-        执行数据上报
-        """
-        try:
-            
-            bat_info = publish_sync("getSysBatt")
-
-            if bat_info:
-                percent = bat_info[1]
-
-                ts = rtc_unix_ts()
-                payload = {
-                    "d": {
-                        "device_id": get_device_id(),
-                        "battery": bat_info[1],
-                        "mv": bat_info[0],
-                    },
-                    "t": "bat",
-                }
-                payload["ts"] = ts
-
-                
-                if self._mqtt_report_enabled and self.mqtt:
-                    self.mqtt.publish_telemetry(cbor_dumps(payload))
-                    log_info(
-                        "[BatteryApp] Reported: {}%, {}mV".format(
-                            bat_info[1], bat_info[0]
-                        )
-                    )
-            else:
-                log_warn("[BatteryApp] Failed to get battery info")
-
-        except Exception as e:
-            log_error("[BatteryApp] Report error:", e)
-
-    def _report_status_once(self):
-        """
-        强制上报一次 bat（用于充电结束后的电压回落补报）
-        不受 _mqtt_report_enabled 开关影响，避免改变心跳节奏。
+        充电结束后只上报一条合并报文，避免先后发送 chg/bat 两条。
+        报文类型沿用 chg，d 内补充 battery/mv 字段。
         """
         try:
             bat_info = publish_sync("getSysBatt")
             if not (isinstance(bat_info, (list, tuple)) and len(bat_info) >= 2):
                 log_warn(
-                    "[BatteryApp] Charge-end bat report skipped: invalid battery data"
+                    "[BatteryApp] Charge-end merged report skipped: invalid battery data"
                 )
                 return
 
@@ -263,19 +225,20 @@ class BatteryApp:
             payload = {
                 "d": {
                     "device_id": get_device_id(),
+                    "charging": 0,
                     "battery": bat_info[1],
                     "mv": bat_info[0],
                 },
-                "t": "bat",
+                "t": "chg",
             }
             payload["ts"] = ts
 
             if self.mqtt:
                 self.mqtt.publish_telemetry(cbor_dumps(payload))
                 log_info(
-                    "[BatteryApp] Charge-end reported: {}%, {}mV".format(
+                    "[BatteryApp] Charge-end merged reported: charging=0, {}%, {}mV".format(
                         bat_info[1], bat_info[0]
                     )
                 )
         except Exception as e:
-            log_error("[BatteryApp] Charge-end report error:", e)
+            log_error("[BatteryApp] Charge-end merged report error:", e)
