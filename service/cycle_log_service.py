@@ -43,6 +43,79 @@ STATE_PATH_LEGACY = "/usr/.cycle_log_state.json"
 
 MAX_EVENTS = 1500
 DEFAULT_MODULE = "unknown"
+JOURNAL_COMPACT_KEYS = {"etype": "e", "ts": "t", "module": "m", "data": "d"}
+JOURNAL_ETYPE_TO_CODE = {
+    "device_reboot": 1,
+    "mqtt_connect_attempt": 2,
+    "mode_switch": 3,
+    "gnss_attempt": 4,
+    "charging_session": 5,
+    "vehicle_event": 6,
+    "watchdog_trigger": 7,
+    "power_event": 8,
+}
+JOURNAL_CODE_TO_ETYPE = {}
+for _k, _v in JOURNAL_ETYPE_TO_CODE.items():
+    JOURNAL_CODE_TO_ETYPE[_v] = _k
+
+JOURNAL_MODULE_TO_CODE = {
+    "cycle_log_service": 1,
+    "mqtt_client": 2,
+    "mode_service": 3,
+    "positioning_app": 4,
+    "battery_app": 5,
+    "vehicle_state_machine_service": 6,
+    "imu_motion_service": 7,
+    "triple_watchdog": 8,
+    "ota_app": 9,
+    "locator_service": 10,
+}
+JOURNAL_CODE_TO_MODULE = {}
+for _k, _v in JOURNAL_MODULE_TO_CODE.items():
+    JOURNAL_CODE_TO_MODULE[_v] = _k
+
+JOURNAL_DATA_KEY_TO_CODE = {
+    "total_reboots": "tr",
+    "event": "ev",
+    "ok": "ok",
+    "bytes": "by",
+    "reason": "rs",
+    "detail": "dt",
+    "mode": "mo",
+    "success": "sc",
+    "open_ts": "os",
+    "end_ts": "es",
+    "ttff_s": "tf",
+    "method": "md",
+    "start_ts": "ss",
+    "new_state": "ns",
+    "old_state": "od",
+    "kind": "kd",
+    "lin_mag_mps2": "lm",
+    "category": "cg",
+    "action": "ac",
+    "etype": "et",
+    "stage": "sg",
+    "errno": "er",
+}
+JOURNAL_DATA_CODE_TO_KEY = {}
+for _k, _v in JOURNAL_DATA_KEY_TO_CODE.items():
+    JOURNAL_DATA_CODE_TO_KEY[_v] = _k
+
+JOURNAL_DATA_VALUE_TO_CODE = {
+    "ev": {"connect": 1, "tx": 2},
+    "mo": {"normal": 1, "power_saving": 2, "find_car": 3, "Registration Model": 4},
+    "md": {"periodic": 1, "loc_once": 2, "find_car": 3, "unknown": 4},
+    "kd": {"vehicle_state": 1, "minor_disturbance": 2, "harsh_dynamics": 3, "impact_collision": 4},
+    "ns": {"unknown": 1, "stopped": 2, "driving": 3},
+    "od": {"unknown": 1, "stopped": 2, "driving": 3},
+}
+JOURNAL_DATA_CODE_TO_VALUE = {}
+for _k, _m in JOURNAL_DATA_VALUE_TO_CODE.items():
+    _rev = {}
+    for _vk, _vv in _m.items():
+        _rev[_vv] = _vk
+    JOURNAL_DATA_CODE_TO_VALUE[_k] = _rev
 
 
 if _thread_mod is not None:
@@ -116,40 +189,195 @@ def _atomic_save_cbor(path, obj):
 
 def _atomic_clear_queue():
     _atomic_save_cbor(QUEUE_PATH, [])
+    _clear_journal_file()
+
+
+def _clear_journal_file():
+    """
+    清理 journal 文件：
+    1) 优先直接截断为 0 字节并校验
+    2) 失败时再尝试删除重建
+    """
     try:
-        uos.remove(JOURNAL_PATH)
+        _safe_mkdir_usr()
+        with open(JOURNAL_PATH, "wb") as f:
+            f.write(b"")
+        try:
+            st = uos.stat(JOURNAL_PATH)
+            if isinstance(st, tuple) and len(st) > 6 and int(st[6]) == 0:
+                return True
+        except Exception:
+            return True
     except Exception:
         pass
+    try:
+        try:
+            uos.remove(JOURNAL_PATH)
+        except Exception:
+            pass
+        with open(JOURNAL_PATH, "wb") as f:
+            f.write(b"")
+        return True
+    except Exception:
+        pass
+    log_warn("[CycleLog] clear journal failed")
+    return False
+
+
+def _rewrite_journal_events(events):
+    """
+    用给定事件列表重写 journal（通常用于上报成功后清空）。
+    采用 tmp + rename，尽量避免旧内容残留。
+    """
+    tmp = JOURNAL_PATH + ".tmp"
+    try:
+        _safe_mkdir_usr()
+        with open(tmp, "w") as f:
+            if isinstance(events, list) and events:
+                for ev in events:
+                    try:
+                        row = _encode_journal_event(ev)
+                        f.write(ujson.dumps(row))
+                        f.write("\n")
+                    except Exception:
+                        pass
+        try:
+            uos.remove(JOURNAL_PATH)
+        except Exception:
+            pass
+        uos.rename(tmp, JOURNAL_PATH)
+        return True
+    except Exception as e:
+        log_warn("[CycleLog] rewrite journal failed:", e)
+        try:
+            uos.remove(tmp)
+        except Exception:
+            pass
+        return False
 
 
 def _append_journal_event(event):
     try:
         _safe_mkdir_usr()
+        ev = _encode_journal_event(event)
         with open(JOURNAL_PATH, "a") as f:
-            f.write(ujson.dumps(event))
+            f.write(ujson.dumps(ev))
             f.write("\n")
         return True
     except Exception:
         return False
 
 
+def _encode_journal_event(event):
+    """
+    journal 轻量瘦身：仅压缩顶层键名，保持代码简单。
+    """
+    if not isinstance(event, dict):
+        return event
+    out = {}
+    for k, v in event.items():
+        nk = JOURNAL_COMPACT_KEYS.get(k, k)
+        nv = v
+        if k == "etype" and isinstance(v, str):
+            nv = JOURNAL_ETYPE_TO_CODE.get(v, v)
+        elif k == "module" and isinstance(v, str):
+            nv = JOURNAL_MODULE_TO_CODE.get(v, v)
+        elif k == "data":
+            nv = _encode_journal_data(v)
+        out[nk] = nv
+    return out
+
+
+def _encode_journal_data(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            nk = JOURNAL_DATA_KEY_TO_CODE.get(k, k)
+            nv = _encode_journal_data(v)
+            if isinstance(nv, str):
+                m = JOURNAL_DATA_VALUE_TO_CODE.get(nk)
+                if isinstance(m, dict):
+                    nv = m.get(nv, nv)
+            out[nk] = nv
+        return out
+    if isinstance(obj, list):
+        out = []
+        for item in obj:
+            out.append(_encode_journal_data(item))
+        return out
+    return obj
+
+
+def _decode_journal_data(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            nk = JOURNAL_DATA_CODE_TO_KEY.get(k, k)
+            nv = _decode_journal_data(v)
+            if isinstance(v, int):
+                m = JOURNAL_DATA_CODE_TO_VALUE.get(k)
+                if isinstance(m, dict):
+                    nv = m.get(v, v)
+            out[nk] = nv
+        return out
+    if isinstance(obj, list):
+        out = []
+        for item in obj:
+            out.append(_decode_journal_data(item))
+        return out
+    return obj
+
+
+def _decode_journal_event(event):
+    """
+    读取 journal：优先解析当前压缩格式，无法识别则按原格式透传。
+    """
+    if not isinstance(event, dict):
+        return None
+    if "e" in event and "t" in event and "d" in event:
+        etype = event.get("e")
+        if isinstance(etype, int):
+            etype = JOURNAL_CODE_TO_ETYPE.get(etype, etype)
+        module = event.get("m")
+        if isinstance(module, int):
+            module = JOURNAL_CODE_TO_MODULE.get(module, module)
+        out = {
+            "etype": etype,
+            "ts": event.get("t"),
+            "data": _decode_journal_data(event.get("d")),
+        }
+        if "m" in event:
+            out["module"] = module
+        for k, v in event.items():
+            if k in ("e", "t", "d", "m"):
+                continue
+            out[k] = v
+        return out
+    if "etype" in event and "ts" in event and "data" in event:
+        return event
+    return None
+
+
 def _load_journal_events():
     out = []
     try:
+        # 流式读取，避免大文件或碎片化内存下 read() 触发内存异常而返回空队列。
         with open(JOURNAL_PATH, "r") as f:
-            raw = f.read()
-        if not raw:
-            return out
-        lines = raw.split("\n")
-        for line in lines:
-            if not line:
-                continue
-            try:
-                ev = ujson.loads(line)
-                if isinstance(ev, dict):
-                    out.append(ev)
-            except Exception:
-                pass
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                if isinstance(line, str):
+                    line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = ujson.loads(line)
+                    ev = _decode_journal_event(ev)
+                    if isinstance(ev, dict):
+                        out.append(ev)
+                except Exception:
+                    pass
     except Exception:
         return out
     return out
@@ -173,10 +401,7 @@ def _compact_journal_if_needed(base_items):
     if len(items) > MAX_EVENTS:
         items = items[-MAX_EVENTS:]
     _atomic_save_cbor(QUEUE_PATH, items)
-    try:
-        uos.remove(JOURNAL_PATH)
-    except Exception:
-        pass
+    _rewrite_journal_events([])
 
 
 def _load_queue():
@@ -188,48 +413,40 @@ def _load_queue():
         data = cbor_loads(raw)
         return data if isinstance(data, list) else []
 
+    items = []
     try:
         uos.stat(QUEUE_PATH)
         items = _read_list_cbor(QUEUE_PATH)
-        j = _load_journal_events()
-        if j:
-            items.extend(j)
-            if len(items) > MAX_EVENTS:
-                items = items[-MAX_EVENTS:]
-            _compact_journal_if_needed(items)
-        return items
     except Exception:
-        pass
-    try:
-        bak = QUEUE_PATH + ".bak"
-        uos.stat(bak)
-        uos.rename(bak, QUEUE_PATH)
-        items = _read_list_cbor(QUEUE_PATH)
-        j = _load_journal_events()
-        if j:
-            items.extend(j)
-            if len(items) > MAX_EVENTS:
-                items = items[-MAX_EVENTS:]
-            _compact_journal_if_needed(items)
-        return items
-    except Exception:
-        pass
-    try:
-        with open(QUEUE_PATH_LEGACY, "r") as f:
-            raw = f.read()
-        if not raw:
-            return []
-        data = ujson.loads(raw)
-        if isinstance(data, list):
-            _atomic_save_cbor(QUEUE_PATH, data)
+        try:
+            bak = QUEUE_PATH + ".bak"
+            uos.stat(bak)
+            uos.rename(bak, QUEUE_PATH)
+            items = _read_list_cbor(QUEUE_PATH)
+        except Exception:
             try:
-                uos.remove(QUEUE_PATH_LEGACY)
+                with open(QUEUE_PATH_LEGACY, "r") as f:
+                    raw = f.read()
+                if raw:
+                    data = ujson.loads(raw)
+                    if isinstance(data, list):
+                        items = data
+                        _atomic_save_cbor(QUEUE_PATH, data)
+                        try:
+                            uos.remove(QUEUE_PATH_LEGACY)
+                        except Exception:
+                            pass
             except Exception:
-                pass
-            return data
-    except Exception:
-        pass
-    return []
+                items = []
+
+    # 无论主队列读取是否成功，都合并 journal 增量事件，避免“journal 有数据但 pending=0”。
+    j = _load_journal_events()
+    if j:
+        items.extend(j)
+        if len(items) > MAX_EVENTS:
+            items = items[-MAX_EVENTS:]
+        _compact_journal_if_needed(items)
+    return items
 
 
 def _load_state():
@@ -849,96 +1066,129 @@ def report_and_clear_cycle_logs(mqtt_app, token=None, max_events=None):
     :return: dict
     """
     lock = _queue_lock
-    if lock is not None:
-        lock.acquire()
+    items = []
+    pending_before = 0
+    items_to_send = []
     try:
-        if mqtt_app is None or not getattr(mqtt_app, "connected", False):
+        # Phase 1: 在锁内拍快照并组包，避免并发改动导致统计抖动
+        if lock is not None:
+            lock.acquire()
+        try:
+            if mqtt_app is None or not getattr(mqtt_app, "connected", False):
+                items = _load_queue()
+                return {
+                    "ok": 0,
+                    "reported": 0,
+                    "pending_before": len(items),
+                    "pending_after": len(items),
+                    "reason": "mqtt_not_connected",
+                }
+
             items = _load_queue()
-            return {
-                "ok": 0,
-                "reported": 0,
-                "pending_before": len(items),
-                "pending_after": len(items),
-                "reason": "mqtt_not_connected",
+            pending_before = len(items)
+            if pending_before <= 0:
+                return {
+                    "ok": 1,
+                    "reported": 0,
+                    "pending_before": 0,
+                    "pending_after": 0,
+                }
+
+            if max_events is not None:
+                try:
+                    max_events = int(max_events)
+                except Exception:
+                    max_events = None
+            if max_events is not None and max_events > 0:
+                items_to_send = items[:max_events]
+            else:
+                items_to_send = items
+
+            st = _load_state()
+            pending_total_reboots = int(st.get("reboot_total", 0) or 0)
+            pending_total_watchdog = int(st.get("watchdog_trigger_total", 0) or 0)
+
+            agg = _aggregate_for_payload(items_to_send)
+
+            payload_d = {
+                "device_id": get_device_id(),
+                "token": token,
+                "totals": {
+                    "reboot_total": pending_total_reboots,
+                    "watchdog_trigger_total": pending_total_watchdog,
+                },
+                "data": agg,
             }
+            payload = {"t": "cycle_log", "d": payload_d, "ts": rtc_unix_ts_int()}
+            payload_bin = cbor_dumps(payload)
+            log_info(
+                "[CycleLog] report snapshot ready: pending_before={}, send_count={}".format(
+                    pending_before, len(items_to_send)
+                )
+            )
+        finally:
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:
+                    pass
 
-        items = _load_queue()
-        pending_before = len(items)
-        if pending_before <= 0:
-            return {
-                "ok": 1,
-                "reported": 0,
-                "pending_before": 0,
-                "pending_after": 0,
-            }
-
-        if max_events is not None:
-            try:
-                max_events = int(max_events)
-            except Exception:
-                max_events = None
-        if max_events is not None and max_events > 0:
-            items_to_send = items[:max_events]
-        else:
-            items_to_send = items
-
-        st = _load_state()
-        pending_total_reboots = int(st.get("reboot_total", 0) or 0)
-        pending_total_watchdog = int(st.get("watchdog_trigger_total", 0) or 0)
-
-        agg = _aggregate_for_payload(items_to_send)
-
-        payload_d = {
-            "device_id": get_device_id(),
-            "token": token,
-            "totals": {
-                "reboot_total": pending_total_reboots,
-                "watchdog_trigger_total": pending_total_watchdog,
-            },
-            "data": agg,
-        }
-        payload = {"t": "cycle_log", "d": payload_d, "ts": rtc_unix_ts_int()}
-        payload_bin = cbor_dumps(payload)
-
+        # Phase 2: 锁外发送，避免 publish_raw 内记录功耗事件时递归拿同一把锁导致死锁
         ok = mqtt_app.publish_raw(payload_bin)
         if not ok:
+            try:
+                cur = _load_queue()
+            except Exception:
+                cur = items
             return {
                 "ok": 0,
                 "reported": 0,
                 "pending_before": pending_before,
-                "pending_after": pending_before,
+                "pending_after": len(cur),
                 "reason": "publish_raw_failed",
             }
+        log_info("[CycleLog] report publish ok")
 
-        
-        remain = items[len(items_to_send) :]
-        _atomic_save_cbor(QUEUE_PATH, remain)
+        # Phase 3: 发送成功后再锁内扣减已发送前缀，并重写 journal
+        if lock is not None:
+            lock.acquire()
         try:
-            uos.remove(JOURNAL_PATH)
-        except Exception:
-            pass
-        return {
-            "ok": 1,
-            "reported": len(items_to_send),
-            "pending_before": pending_before,
-            "pending_after": len(remain),
-        }
+            cur = _load_queue()
+            sent_n = len(items_to_send)
+            if sent_n < 0:
+                sent_n = 0
+            if sent_n > len(cur):
+                sent_n = len(cur)
+            remain = cur[sent_n:]
+            _atomic_save_cbor(QUEUE_PATH, remain)
+            _rewrite_journal_events([])
+            log_info(
+                "[CycleLog] report cleanup done: reported={}, pending_after={}".format(
+                    len(items_to_send), len(remain)
+                )
+            )
+            return {
+                "ok": 1,
+                "reported": len(items_to_send),
+                "pending_before": pending_before,
+                "pending_after": len(remain),
+            }
+        finally:
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:
+                    pass
     except Exception as e:
         log_error("[CycleLog] report failed:", e)
         try:
-            items = _load_queue()
+            cur = _load_queue()
         except Exception:
-            items = []
+            cur = []
         return {
             "ok": 0,
             "reported": 0,
-            "pending_before": len(items),
-            "pending_after": len(items),
+            "pending_before": pending_before if pending_before > 0 else len(cur),
+            "pending_after": len(cur),
             "reason": "exception",
         }
-    finally:
-        if lock is not None:
-            try:
-                lock.release()
-            except Exception:
-                pass

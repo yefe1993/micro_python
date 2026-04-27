@@ -258,21 +258,20 @@ class HeartbeatApp:
                 mode_str = None
             if not isinstance(mode_str, str) or not mode_str:
                 mode_str = "unknown"
-            vehicle_state = None
-            try:
-                vehicle_state = publish_sync("VehicleState/Get")
-            except Exception:
-                vehicle_state = None
-            if not isinstance(vehicle_state, str) or not vehicle_state:
-                vehicle_state = "unknown"
-
             hb = {
                 "device_id": device_id,
                 "battery": bat_percent,
                 "mode": mode_str,
-                "vehicle_state": vehicle_state,
             }
             if mode_str != MODE_REGISTRATION:
+                vehicle_state = None
+                try:
+                    vehicle_state = publish_sync("VehicleState/Get")
+                except Exception:
+                    vehicle_state = None
+                if not isinstance(vehicle_state, str) or not vehicle_state:
+                    vehicle_state = "unknown"
+                hb["vehicle_state"] = vehicle_state
                 hb["location"] = self._read_location(pos_running)
 
             payload = {"d": hb, "t": "hb"}

@@ -182,8 +182,8 @@
   "cmd": "start",
   "val": {
     "token": "ota-20260416-0005",
-    "type": "firmware",
-    "url": "http://example.com/firmware.bin"
+    "type": "archive",
+    "url": "http://ota.pawtrackerx.com/1.1.1.tar.gz"
   }
 }
 ```
