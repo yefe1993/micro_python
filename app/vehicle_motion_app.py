@@ -3,6 +3,7 @@ import utime
 from service.event_mesh import publish_sync
 from service.device_info import get_device_id
 from service.imu_motion_service import ImuMotionService
+from service.motion_feature_fusion_service import MotionFeatureFusionService
 from service.report_queue import report_queue_refresh_quality
 from service.vehicle_state_machine_service import VehicleStateMachineService
 from usr.utils.logger import log_info, log_warn
@@ -25,8 +26,10 @@ class VehicleMotionApp:
                 "impact_telemetry_cb": self._on_impact_telemetry,
                 # 纯 IMU 判定优先提高 moving 召回，避免长时间停在 stopped/parked
                 "moving_confirm_ms": 80,
-                "stationary_confirm_ms": 12000,
+                # 加快 moving->stationary 回落，降低误判 driving 后的 GNSS 额外功耗时长
+                "stationary_confirm_ms": 6000,
                 "debounce_ms": 180,
+                # 保持较保守的 ANY_MOTION 门槛，优先控制误报
                 "any_threshold": 0x10,
                 "enable_health_check_poll": True,
                 "health_check_interval_ms": 1200,
@@ -55,8 +58,15 @@ class VehicleMotionApp:
                 "moving_confirm_events": 1,
                 # 缩短状态最小驻留，降低 stop->driving 切换阻塞
                 "min_state_hold_ms": 600,
-                # stopped/parked -> driving 先给回落窗口，过滤开关门等短促扰动
+                # 保守进入 driving，优先避免误开 GNSS
                 "driving_enter_grace_ms": 15000,
+            }
+        )
+        # 新方案先以观测模式运行，不直接接管现有状态机
+        self.feature_motion_service = MotionFeatureFusionService(
+            config={
+                "enabled": True,
+                "observe_only": True,
             }
         )
         self._motion_enabled_by_mode = None
@@ -160,5 +170,9 @@ class VehicleMotionApp:
         if not should_enable_motion:
             return
         self.motion_service.run_cycle()
+        try:
+            self.feature_motion_service.run_cycle(self.motion_service.get_snapshot())
+        except Exception:
+            pass
         self.vehicle_state_service.run_cycle()
         self._update_loop_sleep_hint()

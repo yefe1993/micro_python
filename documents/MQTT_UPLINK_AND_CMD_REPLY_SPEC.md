@@ -385,6 +385,8 @@
 - GNSS 开关：`{"enabled":true}`
 - 单次定位已启动：`{"started":1}`
 - 周期日志回执：`{"reported":x,"pending_before":y,"pending_after":z,...}`
+- 寻车延时成功：`{"extended_s":300,"expires_in_s":xxx}`
+- 寻车关闭恢复前态：`{"restored_mode":"power_saving"}`
 
 ## 4.2 ERR 错误回执
 
@@ -419,6 +421,7 @@
 - `not_registered`
 - `unknown_type`
 - `unknown_mode_cmd`
+- `find_car_not_active`
 - `unknown_act_cmd`
 - `bad_ota_val`
 - `bad_gnss_val`
@@ -563,6 +566,10 @@
 | `val.req.cmd` | string | Y | 原请求 cmd |
 | `val.token` | string | N | 回显请求 token |
 | `val.extra` | object | N | 扩展结果 |
+
+`val.extra` 常见字段（按命令）：
+- `mode/find_car_delay`：`extended_s:int`、`expires_in_s:int`
+- `mode/find_car_off`：`restored_mode:string`（恢复到进入寻车前的模式）
 
 ### 6.12 ERR（命令错误回执）
 

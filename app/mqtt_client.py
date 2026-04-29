@@ -1005,6 +1005,48 @@ class MQTTClientApp:
             cur_mode = publish_sync("System/GetMode")
         except Exception:
             cur_mode = None
+        if cmd == "find_car_off":
+            ext_res = publish_sync("System/ExitFindCar", None)
+            if isinstance(ext_res, dict) and int(ext_res.get("ok", 0)) == 1:
+                try:
+                    publish_sync("VehiclePolicy/ResyncHeartbeat", None)
+                except Exception:
+                    pass
+                self._mqtt_ctrl_publish_ack(
+                    "mode",
+                    cmd,
+                    val,
+                    ok=1,
+                    extra={"restored_mode": ext_res.get("restored_mode")},
+                )
+                return
+            self._mqtt_ctrl_publish_ack(
+                "mode",
+                cmd,
+                val,
+                ok=1,
+                extra={"already_off": 1},
+            )
+            return
+        if cmd == "find_car_delay":
+            ext_res = publish_sync("System/ExtendFindCar", {"extend_s": 300})
+            if isinstance(ext_res, dict) and int(ext_res.get("ok", 0)) == 1:
+                self._mqtt_ctrl_publish_ack(
+                    "mode",
+                    cmd,
+                    val,
+                    ok=1,
+                    extra={
+                        "extended_s": int(ext_res.get("extended_s", 300)),
+                        "expires_in_s": int(ext_res.get("expires_in_s", 300)),
+                    },
+                )
+                return
+            self._mqtt_ctrl_publish_error(
+                "find_car_not_active",
+                {"cmd": cmd, "need_mode": MODE_FIND_CAR, "current_mode": cur_mode},
+            )
+            return
         mode_actions = {
             "normal": {
                 "target_mode": MODE_NORMAL,
@@ -1029,15 +1071,6 @@ class MQTTClientApp:
                 "post_actions": [("Buzzer/multiple", [3, 0.2])],
                 "ack_on_same_mode": True,
                 "same_mode_extra": {"already": 1},
-            },
-            "find_car_off": {
-                "target_mode": MODE_NORMAL,
-                "same_mode_msg": "[MQTT] Mode find_car_off ignored (not in find_car)",
-                "enable_msg": "[MQTT] Disabling Find Car Mode -> normal",
-                "post_actions": [("VehiclePolicy/ResyncHeartbeat", None)],
-                "ack_on_same_mode": True,
-                "same_mode_extra": {"already_off": 1},
-                "same_mode_check": lambda current: current != MODE_FIND_CAR,
             },
         }
         action = mode_actions.get(cmd)

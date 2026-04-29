@@ -44,8 +44,9 @@
 | `reg` | `register` / `reg` | `token` | 完成注册、持久化标记，切到 `normal`，启动定位，并尝试触发一次心跳 | `type=reg, cmd=ack` |
 | `mode` | `normal` | `token` | 切换普通模式，蜂鸣一次，开启定位 | `type=mode, cmd=ack` |
 | `mode` | `power_saving` | `token` | 切换省电模式，短蜂鸣 | `type=mode, cmd=ack` |
-| `mode` | `find_car` | `token` | 进入寻车模式，蜂鸣提示 | `type=mode, cmd=ack` |
-| `mode` | `find_car_off` | `token` | 退出寻车模式，切回 `normal` | `type=mode, cmd=ack` |
+| `mode` | `find_car` | `token` | 进入寻车模式，蜂鸣提示；默认 5 分钟自动关闭并回 `normal` | `type=mode, cmd=ack` |
+| `mode` | `find_car_delay` | `token` | 仅在寻车模式生效；每次延长 5 分钟（300s） | `type=mode, cmd=ack` |
+| `mode` | `find_car_off` | `token` | 退出寻车模式，恢复到进入寻车前的模式 | `type=mode, cmd=ack` |
 | `ota` | （当前代码未强校验，建议自定义如 `start`） | `token` + OTA 参数 | 满足 OTA 参数即触发 `OTA/Start` | `type=ota, cmd=ack` |
 | `act` | `report_cycle_logs` | `token`, `max_events`(可选) | 触发周期日志上报并清理 | `type=act, cmd=ack` |
 | `act` | `gnss` | `token`, `enable`（也支持 `v/value/on`） | 打开/关闭 GNSS | `type=act, cmd=ack` |
@@ -171,6 +172,17 @@
   "cmd": "find_car_off",
   "val": {
     "token": "find-20260416-0004"
+  }
+}
+```
+
+### 6.4a 寻车延时 5 分钟
+```json
+{
+  "type": "mode",
+  "cmd": "find_car_delay",
+  "val": {
+    "token": "find-20260416-0004a"
   }
 }
 ```
