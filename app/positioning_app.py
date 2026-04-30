@@ -22,6 +22,8 @@ class PositioningApp:
 
     FIND_CAR_REPORT_INTERVAL_S = 5
     FIND_CAR_KEEP_GNSS_INTERVAL_S = 2
+    # 首帧 RMC/GGA 后短留窗，等与 GGA/RMC/V 决判对齐并合并速度与 fix_quality
+    FIX_SETTLE_MS = 150
 
     def __init__(self, mqtt_client):
         """
@@ -82,6 +84,7 @@ class PositioningApp:
         self._last_gnss_startup = "UNKNOWN"
         # 周期定位：0=仍处 HOT 时间窗；1=HOT 窗已结束，同次上星延长为 WARM 等效秒数
         self._periodic_gnss_retry_phase = 0
+        self._fix_settle_start = None
 
     def _on_gnss_startup_mode(self, topic, msg):
         try:
@@ -200,7 +203,95 @@ class PositioningApp:
     def _rtc_now_ts():
         return rtc_unix_ts_int()
 
-    
+    def _gnss_peek_safe(self):
+        try:
+            return publish_sync("gnssPeekData")
+        except Exception:
+            return None
+
+    def _gnss_fix_settle_ready(self):
+        try:
+            t0 = self._fix_settle_start
+            if t0 is None:
+                return True
+            return utime.ticks_diff(utime.ticks_ms(), t0) >= int(self.FIX_SETTLE_MS)
+        except Exception:
+            return True
+
+    def _refresh_last_location_from_gnss(self, data):
+        """保活期用 GNSS 合并后的最新点对齐 _last_location（心跳/GetLast），不额外发 MQTT。"""
+        if not isinstance(data, (list, tuple)) or len(data) < 2:
+            return
+        try:
+            ll = self._last_location
+            if isinstance(ll, dict):
+                lt = ll.get("type")
+                if lt is not None and lt != "loc":
+                    return
+        except Exception:
+            pass
+        try:
+            data = self._normalize_gnss_point_data(data)
+            self._last_location = {
+                "type": "loc",
+                "data": data,
+                "ts": rtc_unix_ts(),
+            }
+        except Exception:
+            pass
+
+    def _finalize_gnss_fix_acquired(self, now, eff_timeout, data):
+        """进入定位成功共用路径（已合并速度与 fix_quality 等）。"""
+        log_info("[Pos] Fix acquired!")
+        try:
+            if (
+                self._gnss_attempt_open_ts is not None
+                and self._gnss_attempt_method
+            ):
+                record_gnss_attempt(
+                    self._gnss_attempt_open_ts,
+                    self._gnss_attempt_method,
+                    now - self._fix_attempt_start,
+                    True,
+                    end_ts=self._rtc_now_ts(),
+                    module="positioning_app",
+                )
+        except Exception:
+            pass
+        self._gnss_attempt_open_ts = None
+        self._gnss_attempt_method = None
+        if self.ttff_diag_enabled and self._fix_attempt_start > 0:
+            log_info(
+                "[Pos][TTFF] {}s (timeout={}s, fail_count={})".format(
+                    now - self._fix_attempt_start, eff_timeout, self.fail_count
+                )
+            )
+        self._fix_settle_start = None
+        if self._once:
+            self._publish_standalone_loc(data, "loc")
+            self.fail_count = 0
+            try:
+                publish_sync("gnssEnable", False)
+            except Exception:
+                pass
+            self.state = "IDLE"
+            self._once = None
+        else:
+            self._periodic_gnss_retry_phase = 0
+            self._report_location(data)
+            self.fail_count = 0
+            if self.warm_hold_s > 0:
+                self._hold_until = now + self.warm_hold_s
+                self.state = "HOLD_AFTER_FIX"
+                log_debug(
+                    "[Pos] Fix done. Keep GNSS ON for {}s warm hold.".format(
+                        self.warm_hold_s
+                    )
+                )
+            else:
+                log_debug("[Pos] Fix done. Turning GNSS OFF...")
+                publish_sync("gnssEnable", False)
+                self.state = "IDLE"
 
     def _on_set_fix_timeout(self, topic, msg):
         """动态设置 GNSS 搜星超时（秒）。"""
@@ -306,7 +397,11 @@ class PositioningApp:
             timeout_s = 60
         if timeout_s > 300:
             timeout_s = 300
-        if self.state == "WAITING_FIX" or self.state == "HOLD_AFTER_FIX":
+        if (
+            self.state == "WAITING_FIX"
+            or self.state == "WAITING_FIX_SETTLE"
+            or self.state == "HOLD_AFTER_FIX"
+        ):
             
             try:
                 if self._gnss_attempt_open_ts is not None and self._gnss_attempt_method:
@@ -329,6 +424,7 @@ class PositioningApp:
                 pass
             self.state = "IDLE"
             self._hold_until = 0
+            self._fix_settle_start = None
         self._trigger_pending = False
         self._once = {"timeout_s": timeout_s}
         try:
@@ -352,6 +448,7 @@ class PositioningApp:
         self.state = "WAITING_FIX"
         self.fix_start_time = now
         self._fix_attempt_start = now
+        self._fix_settle_start = None
         log_info("[Pos] loc_once started, timeout={}s".format(timeout_s))
         return True
 
@@ -394,6 +491,7 @@ class PositioningApp:
                 self._fix_attempt_start = 0
                 self._once = None
                 self._trigger_pending = False
+                self._fix_settle_start = None
 
     def _is_find_car_mode(self):
         try:
@@ -457,7 +555,7 @@ class PositioningApp:
         """
         三层防护之 L2：GNSS 长时间停在 WAITING_FIX（超过 fix_timeout + grace_s）则强制关星并回到 IDLE。
         """
-        if self.state != "WAITING_FIX":
+        if self.state not in ("WAITING_FIX", "WAITING_FIX_SETTLE"):
             return
         if not self.running and self._once is None:
             return
@@ -547,17 +645,48 @@ class PositioningApp:
                 self.fix_start_time = now
                 self._fix_attempt_start = now
                 self._periodic_gnss_retry_phase = 0
+                self._fix_settle_start = None
 
-        elif self.state == "WAITING_FIX":
+        elif self.state in ("WAITING_FIX", "WAITING_FIX_SETTLE"):
             eff_timeout = (
                 int(self._once["timeout_s"]) if self._once else int(self.fix_timeout)
             )
-            
-            data = publish_sync("gnssGetData")
-            if data:
-                
-                log_info("[Pos] Fix acquired!")
-                
+
+            if now - self.fix_start_time >= eff_timeout:
+                self._fix_settle_start = None
+                # HOT 6s 内未出点：不关星、不重发 PCAS10（温启动会按手册清星历，反而可能更慢）；
+                # 仅在同一次上星会话中把等待延长到与 profile 中 WARM 相同的秒数。
+                _warm_budget_s = 35
+                will_extend_hot_session = (
+                    not self._once
+                    and self._periodic_gnss_retry_phase == 0
+                    and self._last_gnss_startup == "HOT"
+                )
+                if self.ttff_diag_enabled and self._fix_attempt_start > 0:
+                    if not will_extend_hot_session:
+                        log_warn(
+                            "[Pos][TTFF] timeout {}s (fail_count={})".format(
+                                now - self._fix_attempt_start, self.fail_count
+                            )
+                        )
+                if will_extend_hot_session:
+                    self._periodic_gnss_retry_phase = 1
+                    log_info(
+                        "[Pos] HOT {}s window done, keep GNSS on {}s more (same session)".format(
+                            eff_timeout, _warm_budget_s
+                        )
+                    )
+                    try:
+                        publish_sync(
+                            "Positioning/SetFixTimeout", int(_warm_budget_s)
+                        )
+                    except Exception:
+                        self.fix_timeout = int(_warm_budget_s)
+                    self.fix_start_time = utime.time()
+                    return
+
+                log_warn("[Pos] GNSS Fix timeout. Switching to LBS...")
+
                 try:
                     if (
                         self._gnss_attempt_open_ts is not None
@@ -567,7 +696,7 @@ class PositioningApp:
                             self._gnss_attempt_open_ts,
                             self._gnss_attempt_method,
                             now - self._fix_attempt_start,
-                            True,
+                            False,
                             end_ts=self._rtc_now_ts(),
                             module="positioning_app",
                         )
@@ -575,129 +704,73 @@ class PositioningApp:
                     pass
                 self._gnss_attempt_open_ts = None
                 self._gnss_attempt_method = None
-                if self.ttff_diag_enabled and self._fix_attempt_start > 0:
-                    log_info(
-                        "[Pos][TTFF] {}s (timeout={}s, fail_count={})".format(
-                            now - self._fix_attempt_start, eff_timeout, self.fail_count
-                        )
-                    )
+                self._periodic_gnss_retry_phase = 0
+
+                publish_sync("gnssEnable", False)
+
+                lbs_type, lbs_data = self.lbs.get_location()
                 if self._once:
-                    self._publish_standalone_loc(data, "loc")
-                    self.fail_count = 0
-                    try:
-                        publish_sync("gnssEnable", False)
-                    except Exception:
-                        pass
+                    if lbs_type:
+                        log_info("[Pos] LBS acquired! Type: {}".format(lbs_type))
+                        try:
+                            self._publish_standalone_loc(lbs_data, lbs_type)
+                            self.fail_count = 0
+                        except Exception as e:
+                            log_error("[Pos] Report LBS error:", e)
+                    else:
+                        log_warn("[Pos] LBS failed. No location data available.")
+                        self.fail_count += 1
                     self.state = "IDLE"
                     self._once = None
                 else:
-                    self._periodic_gnss_retry_phase = 0
-                    self._report_location(data)
-
-                    self.fail_count = 0  
-                    if self.warm_hold_s > 0:
-                        self._hold_until = now + self.warm_hold_s
-                        self.state = "HOLD_AFTER_FIX"
-                        log_debug(
-                            "[Pos] Fix done. Keep GNSS ON for {}s warm hold.".format(
-                                self.warm_hold_s
-                            )
-                        )
-                    else:
-                        log_debug("[Pos] Fix done. Turning GNSS OFF...")
-                        publish_sync("gnssEnable", False)
-                        self.state = "IDLE"
-            else:
-                
-                if now - self.fix_start_time >= eff_timeout:
-                    # HOT 6s 内未出点：不关星、不重发 PCAS10（温启动会按手册清星历，反而可能更慢）；
-                    # 仅在同一次上星会话中把等待延长到与 profile 中 WARM 相同的秒数。
-                    _warm_budget_s = 35
-                    will_extend_hot_session = (
-                        not self._once
-                        and self._periodic_gnss_retry_phase == 0
-                        and self._last_gnss_startup == "HOT"
-                    )
-                    if self.ttff_diag_enabled and self._fix_attempt_start > 0:
-                        if not will_extend_hot_session:
-                            log_warn(
-                                "[Pos][TTFF] timeout {}s (fail_count={})".format(
-                                    now - self._fix_attempt_start, self.fail_count
-                                )
-                            )
-                    if will_extend_hot_session:
-                        self._periodic_gnss_retry_phase = 1
-                        log_info(
-                            "[Pos] HOT {}s window done, keep GNSS on {}s more (same session)".format(
-                                eff_timeout, _warm_budget_s
-                            )
-                        )
+                    if lbs_type:
+                        log_info("[Pos] LBS acquired! Type: {}".format(lbs_type))
                         try:
-                            publish_sync(
-                                "Positioning/SetFixTimeout", int(_warm_budget_s)
-                            )
-                        except Exception:
-                            self.fix_timeout = int(_warm_budget_s)
-                        self.fix_start_time = utime.time()
-                        return
-
-                    log_warn("[Pos] GNSS Fix timeout. Switching to LBS...")
-                    
-                    try:
-                        if (
-                            self._gnss_attempt_open_ts is not None
-                            and self._gnss_attempt_method
-                        ):
-                            record_gnss_attempt(
-                                self._gnss_attempt_open_ts,
-                                self._gnss_attempt_method,
-                                now - self._fix_attempt_start,
-                                False,
-                                end_ts=self._rtc_now_ts(),
-                                module="positioning_app",
-                            )
-                    except Exception:
-                        pass
-                    self._gnss_attempt_open_ts = None
-                    self._gnss_attempt_method = None
-                    self._periodic_gnss_retry_phase = 0
-                    
-                    publish_sync("gnssEnable", False)
-
-                    
-                    lbs_type, lbs_data = self.lbs.get_location()
-                    if self._once:
-                        if lbs_type:
-                            log_info("[Pos] LBS acquired! Type: {}".format(lbs_type))
-                            try:
-                                self._publish_standalone_loc(lbs_data, lbs_type)
-                                self.fail_count = 0
-                            except Exception as e:
-                                log_error("[Pos] Report LBS error:", e)
-                        else:
-                            log_warn("[Pos] LBS failed. No location data available.")
-                            self.fail_count += 1
-                        self.state = "IDLE"
-                        self._once = None
+                            self._report_location(lbs_data, lbs_type)
+                            self.fail_count = 0
+                        except Exception as e:
+                            log_error("[Pos] Report LBS error:", e)
                     else:
-                        if lbs_type:
-                            log_info("[Pos] LBS acquired! Type: {}".format(lbs_type))
-                            try:
-                                self._report_location(lbs_data, lbs_type)
-                                self.fail_count = 0  
-                            except Exception as e:
-                                log_error("[Pos] Report LBS error:", e)
-                        else:
-                            log_warn("[Pos] LBS failed. No location data available.")
-                            self.fail_count += 1  
-                            log_debug(
-                                "[Pos] Fail count increased to {}".format(
-                                    self.fail_count
-                                )
+                        log_warn("[Pos] LBS failed. No location data available.")
+                        self.fail_count += 1
+                        log_debug(
+                            "[Pos] Fail count increased to {}".format(
+                                self.fail_count
                             )
+                        )
 
-                        self.state = "IDLE"
+                    self.state = "IDLE"
+
+            elif self.state == "WAITING_FIX_SETTLE":
+                if not self._gnss_fix_settle_ready():
+                    return
+                pk0 = self._gnss_peek_safe()
+                data = None
+                try:
+                    data = publish_sync("gnssGetData")
+                except Exception:
+                    data = None
+                if not data:
+                    data = pk0 or self._gnss_peek_safe()
+                if not data:
+                    self.state = "WAITING_FIX"
+                    self._fix_settle_start = None
+                    return
+                self._finalize_gnss_fix_acquired(now, eff_timeout, data)
+
+            else:
+                pk_entry = self._gnss_peek_safe()
+                if pk_entry:
+                    self.state = "WAITING_FIX_SETTLE"
+                    try:
+                        self._fix_settle_start = utime.ticks_ms()
+                    except AttributeError:
+                        self._fix_settle_start = None
+
         elif self.state == "HOLD_AFTER_FIX":
+            pk_hb = self._gnss_peek_safe()
+            if pk_hb:
+                self._refresh_last_location_from_gnss(pk_hb)
             if now >= self._hold_until:
                 log_debug("[Pos] Warm hold done. Turning GNSS OFF...")
                 publish_sync("gnssEnable", False)

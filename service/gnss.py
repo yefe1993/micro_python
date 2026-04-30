@@ -8,7 +8,7 @@ from usr.utils.logger import log_debug, log_info, log_warn, log_error
 
 from driver.gnss_uart import ATGM336H
 from service.event_mesh import publish_sync as _event_publish_sync, subscribe as _event_subscribe
-from service.gnss_sbas import GGA_Q_UNKNOWN, SbasModule
+from service.gnss_sbas import GGA_Q_GPS, GGA_Q_UNKNOWN, SbasModule
 
 
 class _LogShim:
@@ -929,6 +929,106 @@ class GNSS:
             pass
         return None
 
+    def _coords_same_burst(self, a, b):
+        try:
+            dlat = abs(float(a[0]) - float(b[0]))
+            dlng = abs(float(a[1]) - float(b[1]))
+            return dlat <= 0.003 and dlng <= 0.003
+        except Exception:
+            return False
+
+    def _normalize_fix_len7(self, row):
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            return None
+        r = list(row[:7])
+        while len(r) < 7:
+            i = len(r)
+            if i == 2:
+                r.append(0.0)
+            elif i == 3:
+                r.append(0)
+            elif i == 4:
+                r.append(0.0)
+            elif i == 5:
+                r.append(0.0)
+            else:
+                r.append(GGA_Q_UNKNOWN)
+        return r
+
+    def _merge_hdop_pick(self, a, b):
+        candidates = []
+        for h in (a, b):
+            try:
+                v = float(h)
+            except Exception:
+                continue
+            if 0 < v < 99:
+                candidates.append(v)
+        if not candidates:
+            return 0.0
+        return round(min(candidates), 1)
+
+    def _merge_fix_snapshots(self, old, new):
+        """
+        同一上星会话内 successive NMEA 行可能先后给出 RMC(速度)/GGA(质量/精度) 等字段；
+        将 self.data 按坐标簇合并，避免首个有效句抢占后后继字段永远无法进入上传缓冲区。
+        坐标漂移超过阈值则视为新的一次定位，整条替换。
+        """
+        n = self._normalize_fix_len7(new)
+        if not n:
+            return old
+        if old is None:
+            return n
+        o = self._normalize_fix_len7(old)
+        if not o:
+            return n
+        if not self._coords_same_burst(o, n):
+            return n
+
+        lat = round(float(n[0]), 5)
+        lng = round(float(n[1]), 5)
+        try:
+            os = float(o[2] or 0)
+        except Exception:
+            os = 0.0
+        try:
+            ns = float(n[2] or 0)
+        except Exception:
+            ns = 0.0
+        if ns > 0:
+            sp = ns
+        elif os > 0:
+            sp = os
+        else:
+            sp = 0.0
+        sp = round(sp, 2)
+        sat_used = int(max(int(o[3] or 0), int(n[3] or 0)))
+        try:
+            snr = max(float(o[4] or 0), float(n[4] or 0))
+        except Exception:
+            snr = 0.0
+        snr = round(snr, 1)
+        hdop = self._merge_hdop_pick(o[5], n[5])
+
+        def _fq(x):
+            try:
+                v = int(x)
+            except Exception:
+                return GGA_Q_UNKNOWN
+            return v
+
+        fq_o = _fq(o[6]) if len(o) > 6 else GGA_Q_UNKNOWN
+        fq_n = _fq(n[6]) if len(n) > 6 else GGA_Q_UNKNOWN
+        fq_vals = []
+        for x in (fq_o, fq_n):
+            if x != GGA_Q_UNKNOWN and x >= GGA_Q_GPS:
+                fq_vals.append(x)
+        if not fq_vals:
+            fq_vals = [x for x in (fq_o, fq_n) if x != GGA_Q_UNKNOWN]
+        fq = max(fq_vals) if fq_vals else GGA_Q_UNKNOWN
+
+        return [lat, lng, sp, sat_used, snr, hdop, fq]
+
     def start(self):
         """
         启动 GNSS 线程
@@ -1038,12 +1138,13 @@ class GNSS:
                             sentence = line + "\r\n"
                             data = self.parse(sentence)
                             if data:
-                                self.data = data
+                                self.data = self._merge_fix_snapshots(self.data, data)
+                                merged = self.data
                                 try:
-                                    self._save_last_fix(data)
+                                    self._save_last_fix(merged)
                                 except Exception:
                                     pass
-                                self._log.info("Location fix: {}".format(data))
+                                self._log.info("Location fix: {}".format(merged))
 
                 except Exception as e:
                     self._log.error("Parse error: {}".format(e))
@@ -1062,3 +1163,15 @@ class GNSS:
         data = self.data
         self.data = None
         return data
+
+    def peek(self):
+        """
+        查看最新合并后的定位点副本，不清除缓冲区（可与 get() 配合在保活期补全字段）。
+        """
+        d = self.data
+        if d is None:
+            return None
+        try:
+            return list(d)
+        except Exception:
+            return d

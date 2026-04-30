@@ -17,6 +17,7 @@ class LocatorService:
         
         subscribe("gnssEnable", self.on_enable)
         subscribe("gnssGetData", self.on_get_data)
+        subscribe("gnssPeekData", self.on_peek_data)
 
     def on_enable(self, topic, msg):
         """
@@ -52,3 +53,7 @@ class LocatorService:
         :return: 字典格式的定位数据 或 None
         """
         return self.locator.get()
+
+    def on_peek_data(self, topic, msg):
+        """获取 GNSS 层当前合并后的定位点（读走 get 前补全 RMC/GGA 等字段用）。"""
+        return self.locator.peek()
