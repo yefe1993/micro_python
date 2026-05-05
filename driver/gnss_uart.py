@@ -8,7 +8,7 @@ class UartDevice:
     封装串口基本读写操作
     """
 
-    def __init__(self, uart_no=UART.UART0, baud=115200):
+    def __init__(self, uart_no=UART.UART2, baud=115200):
         self.uart = UART(uart_no, baud, 8, 0, 1, 0)
 
     def read(self):
@@ -38,7 +38,7 @@ class ATGM336H(UartDevice):
     """
 
     def __init__(self):
-        self.power = Pin(Pin.GPIO38, Pin.OUT, Pin.PULL_DISABLE, 0)
+        self.power = Pin(Pin.GPIO28, Pin.OUT, Pin.PULL_DISABLE, 0)
         super().__init__()
 
     def sleep(self):

@@ -64,7 +64,7 @@ JOURNAL_MODULE_TO_CODE = {
     "mode_service": 3,
     "positioning_app": 4,
     "battery_app": 5,
-    "vehicle_state_machine_service": 6,
+    "vehicle_motion_state_service": 6,
     "imu_motion_service": 7,
     "triple_watchdog": 8,
     "ota_app": 9,

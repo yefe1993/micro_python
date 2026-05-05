@@ -15,7 +15,7 @@ class BasicEventService:
     """
 
     def __init__(self):
-        self.leds = [Led(1), Led(2)]
+        self.leds = [Led(40), Led(41)]
 
         self.buzzer = Buzzer()
         try:

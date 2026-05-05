@@ -1,5 +1,7 @@
 """
-现网阈值法对比脚本（IMU moving/stationary + VehicleState 状态机）
+对照脚本：IMU 内部 moving/stationary vs 融合 feature 态 vs 业务 vehicle 态。
+
+与 main 一致：VehicleMotionStateService 单服务内完成融合 + 车辆状态。
 
 设备用法：
   import threshold_state_method_loop_test
@@ -19,61 +21,36 @@ except Exception:
     from service.imu_motion_service import ImuMotionService
 
 try:
-    from usr.service.vehicle_state_machine_service import VehicleStateMachineService
+    from usr.service.vehicle_motion_state_service import VehicleMotionStateService
 except Exception:
-    from service.vehicle_state_machine_service import VehicleStateMachineService
+    from service.vehicle_motion_state_service import VehicleMotionStateService
+
+try:
+    from service.motion_feature_fusion_profile import (
+        FUSION_FEATURE_CONFIG,
+        FUSION_IMU_CONFIG,
+        FUSION_MAIN_LOOP_TICK_MS,
+    )
+except Exception:
+    from usr.service.motion_feature_fusion_profile import (
+        FUSION_FEATURE_CONFIG,
+        FUSION_IMU_CONFIG,
+        FUSION_MAIN_LOOP_TICK_MS,
+    )
 
 from usr.utils.logger import log_info, log_warn, log_error
 
 
 RUN_SECONDS = 0
-TICK_MS = 200
+TICK_MS = int(FUSION_MAIN_LOOP_TICK_MS)
 PRINT_EVERY_MS = 1000
 
 TEST_FEED_WDT = True
 TEST_WDT_PERIOD_S = 120
 BOOT_INIT_POWER = True
 
-IMU_CONFIG = {
-    "enabled": True,
-    "enable_power_prepare": True,
-    "use_wakeup": False,
-    "enable_health_check_poll": True,
-    "health_check_interval_ms": 1200,
-    "degraded_poll_interval_ms": 200,
-    "moving_confirm_ms": 80,
-    "stationary_confirm_ms": 6000,
-    "debounce_ms": 180,
-    "any_threshold": 0x10,
-    "enable_harsh_event": True,
-    "harsh_only_when_moving": True,
-    "harsh_lin_mag_threshold_mps2": 16.0,
-    "harsh_burst_samples": 8,
-    "harsh_sample_gap_ms": 4,
-    "harsh_gravity_alpha": 0.96,
-    "harsh_cooldown_ms": 2500,
-    "harsh_rearm_quiet_mps2": 2.0,
-    "enable_impact_event": True,
-    "impact_lin_mag_threshold_mps2": 28.0,
-    "impact_burst_samples": 8,
-    "impact_sample_gap_ms": 3,
-    "impact_gravity_alpha": 0.96,
-    "impact_cooldown_ms": 2000,
-    "impact_rearm_quiet_mps2": 2.5,
-    "enable_minor_event": True,
-    "minor_lin_mag_threshold_mps2": 4.8,
-    "minor_burst_samples": 8,
-    "minor_sample_gap_ms": 6,
-    "minor_cooldown_ms": 6000,
-    "minor_rearm_quiet_mps2": 1.5,
-}
-
-VSM_CONFIG = {
-    "moving_confirm_events": 1,
-    "stationary_confirm_events": 1,
-    "min_state_hold_ms": 600,
-    "driving_enter_grace_ms": 15000,
-}
+IMU_CONFIG = dict(FUSION_IMU_CONFIG)
+IMU_CONFIG["publish_vehicle_motion_events"] = False
 
 
 def _safe_float(v):
@@ -99,9 +76,9 @@ def _self_check():
     except Exception as e:
         errs.append("ImuMotionService_unavailable:{}".format(e))
     try:
-        _ = VehicleStateMachineService
+        _ = VehicleMotionStateService
     except Exception as e:
-        errs.append("VehicleStateMachineService_unavailable:{}".format(e))
+        errs.append("VehicleMotionStateService_unavailable:{}".format(e))
 
     if errs:
         for e in errs:
@@ -131,7 +108,7 @@ def _init_power_if_needed():
 def run_test(run_seconds=0, tick_ms=200, print_every_ms=1000, feed_wdt=True):
     out = {"ok": True, "samples": 0, "errors": []}
     imu = None
-    vsm = None
+    motion_state = None
     test_wdt = None
     last_print_ms = 0
 
@@ -157,7 +134,10 @@ def run_test(run_seconds=0, tick_ms=200, print_every_ms=1000, feed_wdt=True):
             out["errors"].append("imu_start_failed")
             return out
 
-        vsm = VehicleStateMachineService(config=dict(VSM_CONFIG))
+        ms_cfg = dict(FUSION_FEATURE_CONFIG)
+        ms_cfg["observe_only"] = False
+        ms_cfg["min_state_hold_ms"] = 600
+        motion_state = VehicleMotionStateService(config=ms_cfg)
         start_ms = utime.ticks_ms()
         log_info(
             "[THRESHOLD_STATE_TEST] loop start tick={}ms print={}ms".format(
@@ -174,12 +154,12 @@ def run_test(run_seconds=0, tick_ms=200, print_every_ms=1000, feed_wdt=True):
                     pass
 
             imu.run_cycle()
-            vsm.run_cycle()
+            motion_state.run_cycle(imu.get_snapshot())
             out["samples"] += 1
 
             if utime.ticks_diff(now, last_print_ms) >= int(print_every_ms):
                 imu_snap = imu.get_snapshot()
-                vsm_snap = vsm.get_snapshot()
+                ms_snap = motion_state.get_snapshot()
 
                 hl = _safe_float(imu_snap.get("harsh_last_lin_mag"))
                 il = _safe_float(imu_snap.get("impact_last_lin_mag"))
@@ -191,14 +171,14 @@ def run_test(run_seconds=0, tick_ms=200, print_every_ms=1000, feed_wdt=True):
                     mm = ml
 
                 log_info(
-                    "[THRESHOLD_STATE_TEST] imu={} vsm={} move_mag={} harsh={} impact={} minor={} grace={}ms".format(
+                    "[THRESHOLD_STATE_TEST] imu_irq_state={} feature={} vehicle={} move_mag={} harsh={} impact={} minor={}".format(
                         imu_snap.get("state"),
-                        vsm_snap.get("state"),
+                        ms_snap.get("state"),
+                        ms_snap.get("vehicle_state"),
                         _fmt_f(mm),
                         _fmt_f(hl),
                         _fmt_f(il),
                         _fmt_f(ml),
-                        vsm_snap.get("config", {}).get("driving_enter_grace_ms"),
                     )
                 )
                 last_print_ms = now
@@ -230,7 +210,7 @@ def run_test(run_seconds=0, tick_ms=200, print_every_ms=1000, feed_wdt=True):
 
 
 def main():
-    log_info("[THRESHOLD_STATE_TEST] start (现网阈值法状态判定)")
+    log_info("[THRESHOLD_STATE_TEST] start (IMU vs feature vs VehicleState)")
     _init_power_if_needed()
     if not _self_check():
         return {"ok": False, "errors": ["self_check_failed"]}
