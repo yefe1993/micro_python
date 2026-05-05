@@ -51,42 +51,14 @@ class BatteryManager:
 
         
         try:
-            
-            
-
-            
-            self.charging_io = None
             self.charging = False
-
-            try:
-                from pm import WakeUp
-
-                
-                obj = WakeUp(WakeUp.WAKEUP0, WakeUp.PULL_PU)
-
-                
-                if hasattr(obj, "read") and hasattr(obj, "enable"):
-                    self.charging_io = obj
-                    self.charging_io.enable()
-                    self.charging = not bool(self.charging_io.read())
-                    self._log.info("WakeUp init success")
-                else:
-                    self._log.warn(
-                        "WakeUp init returned invalid object: {}, type: {}".format(
-                            obj, type(obj)
-                        )
-                    )
-                    self.charging_io = None
-
-            except ImportError:
-                self._log.warn("pm.WakeUp not found")
-            except Exception as e:
-                self._log.error("WakeUp init failed: {}".format(e))
-                self.charging_io = None
-                self.charging = False
-
+            if self.usb and hasattr(self.usb, "getStatus"):
+                self.charging = bool(self.usb.getStatus())
+                self._log.info("USB charging detect init success")
+            else:
+                self._log.warn("USB.getStatus unavailable, charging defaults to False")
         except Exception as e:
-            self._log.error("Charging IO init failed: {}".format(e))
+            self._log.error("USB charging init failed: {}".format(e))
             self.charging = False
 
         
@@ -225,19 +197,12 @@ class BatteryManager:
         """
         判断是否正在充电
         """
-        
-        
-        if hasattr(self, "charging_io") and self.charging_io:
+        if self.usb and hasattr(self.usb, "getStatus"):
             try:
-                
-                if hasattr(self.charging_io, "read"):
-                    self.charging = not bool(self.charging_io.read())
-                else:
-                    self.charging = False
+                self.charging = bool(self.usb.getStatus())
             except Exception as e:
-                
                 if not hasattr(self, "_charging_error_logged"):
-                    self._log.error("Read charging IO error: {}".format(e))
+                    self._log.error("Read USB status error: {}".format(e))
                     self._charging_error_logged = True
 
         return self.charging
@@ -261,5 +226,13 @@ class BatteryManager:
         """
         USB 插入/拔出回调
         """
-        
-        pass
+        try:
+            self.charging = bool(status)
+            self._log.info(
+                "USB status changed: {} ({})".format(
+                    int(bool(status)),
+                    "charging" if self.charging else "not charging",
+                )
+            )
+        except Exception as e:
+            self._log.error("USB callback error: {}".format(e))

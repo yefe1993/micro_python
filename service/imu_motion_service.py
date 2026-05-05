@@ -90,6 +90,10 @@ class ImuMotionService:
         "minor_min_publish_interval_ms": 0,
         "minor_rearm_quiet_mps2": 2.0,
         "minor_gravity_alpha": 0.98,
+        # False：仍维护 IMU moving/stationary 内部状态与快照，但不发布 Motion/Changed（车辆态由特征融合决定）
+        "publish_vehicle_motion_events": True,
+        # True：在 publish_vehicle_motion_events=False 时仍打印 unknown->moving 等内部态（调试用，默认关）
+        "log_imu_state_transitions": False,
     }
 
     def __init__(self, config=None):
@@ -228,9 +232,13 @@ class ImuMotionService:
             "ts_ms": self._last_state_change_ms,
             "status": self._last_status,
         }
-        publish_async("Motion/Changed", payload)
-        publish_async("Vehicle/MotionChanged", payload)
-        log_info("[Motion] {} -> {} ({})".format(old_state, new_state, reason))
+        pub = self._normalize_bool(self.cfg.get("publish_vehicle_motion_events", True))
+        if pub:
+            publish_async("Motion/Changed", payload)
+            publish_async("Vehicle/MotionChanged", payload)
+            log_info("[Motion] {} -> {} ({})".format(old_state, new_state, reason))
+        elif self._normalize_bool(self.cfg.get("log_imu_state_transitions", False)):
+            log_info("[Motion] {} -> {} ({})".format(old_state, new_state, reason))
 
     def _apply_state_logic(self):
         now = utime.ticks_ms()

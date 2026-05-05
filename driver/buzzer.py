@@ -3,7 +3,7 @@ from misc import PWM_V2
 
 
 class Buzzer:
-    def __init__(self, pwm=PWM_V2.PWM8):
+    def __init__(self, pwm=PWM_V2.PWM7):
         # 默认音色：与原实现一致（2750Hz / 50% duty）
         self.pwm = PWM_V2(pwm, 3000.0, 50)
         self.lock = _thread.allocate_lock()

@@ -29,7 +29,7 @@ class BatteryApp:
 
         
         
-        self._chg_debounce_s = 10
+        self._chg_debounce_s = 5
         self._pending_charging_status = None
         self._pending_chg_since_ts = 0
 

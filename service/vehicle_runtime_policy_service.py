@@ -1,7 +1,7 @@
 import utime
 
 from service.event_mesh import subscribe, publish_sync
-from service.mode_constants import MODE_FIND_CAR
+from service.mode_constants import MODE_FIND_CAR, MODE_NORMAL, MODE_POWER_SAVING
 from usr.utils.logger import log_info, log_warn
 
 
@@ -12,13 +12,14 @@ class VehicleRuntimePolicyService:
     - driving 起步阶段快速触发定位
     - driving 稳态按 GNSS 速度自适应心跳
     - parked 后上报一次停车定位并拉长心跳
-    - 寻宠（find_car）模式不使用本服务的心跳覆盖，由 HeartbeatApp 使用固定短间隔
+    - 寻车（find_car）模式不使用本服务的心跳覆盖，由 HeartbeatApp 使用固定短间隔
     """
 
     DEFAULT_CONFIG = {
         "driving_bootstrap_interval_s": 15,
         "driving_bootstrap_window_s": 25,
         "driving_speed_eval_interval_s": 5,
+        "power_saving_speed_interval_scale": 2.0,
         "stopped_interval_s": 120,
         "parked_interval_s": 300,
         "parked_loc_once_timeout_s": 60,
@@ -84,17 +85,28 @@ class VehicleRuntimePolicyService:
         except Exception:
             return False
 
-    def _speed_to_interval_s(self, speed_kmh):
+    def _mode_adjusted_driving_interval_s(self, base_interval_s, mode):
+        iv = self._safe_int(base_interval_s, 60)
+        if mode != MODE_POWER_SAVING:
+            return iv
+        scale = self._safe_float(
+            self.cfg.get("power_saving_speed_interval_scale", 2.0), 2.0
+        )
+        if scale < 1.0:
+            scale = 1.0
+        return max(10, int(iv * scale))
+
+    def _speed_to_interval_s(self, speed_kmh, mode=MODE_NORMAL):
         s = self._safe_float(speed_kmh, -1.0)
         if s < 0:
-            return 60
+            return self._mode_adjusted_driving_interval_s(60, mode)
         if s < 5:
-            return 90
+            return self._mode_adjusted_driving_interval_s(90, mode)
         if s < 20:
-            return 60
+            return self._mode_adjusted_driving_interval_s(60, mode)
         if s < 60:
-            return 30
-        return 15
+            return self._mode_adjusted_driving_interval_s(30, mode)
+        return self._mode_adjusted_driving_interval_s(15, mode)
 
     def _read_last_gnss_speed_kmh(self):
         try:
@@ -225,7 +237,7 @@ class VehicleRuntimePolicyService:
         if isinstance(cur, str) and cur != self._state:
             self._apply_state_transition(self._state, cur)
 
-    def _update_driving_interval_by_speed_if_due(self):
+    def _update_driving_interval_by_speed_if_due(self, mode):
         now = utime.time()
         eval_s = self._safe_int(
             self.cfg.get("driving_speed_eval_interval_s", 5), 5
@@ -242,11 +254,13 @@ class VehicleRuntimePolicyService:
             return
 
         speed = self._read_last_gnss_speed_kmh()
-        iv = self._speed_to_interval_s(speed)
+        iv = self._speed_to_interval_s(speed, mode=mode)
         if speed is None:
-            self._set_hb_interval(iv, "driving_speed_unknown")
+            self._set_hb_interval(iv, "driving_speed_unknown_mode={}".format(mode))
         else:
-            self._set_hb_interval(iv, "driving_speed_{:.1f}".format(speed))
+            self._set_hb_interval(
+                iv, "driving_speed_{:.1f}_mode={}".format(speed, mode)
+            )
 
     def run_cycle(self):
         try:
@@ -261,7 +275,7 @@ class VehicleRuntimePolicyService:
 
         self._poll_vehicle_state_if_due()
         if self._state == "driving":
-            self._update_driving_interval_by_speed_if_due()
+            self._update_driving_interval_by_speed_if_due(mode)
             return
         if self._state == "parked" and (not self._parked_report_done):
             self._try_report_parked_loc_once()
