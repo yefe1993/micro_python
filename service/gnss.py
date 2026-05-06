@@ -7,6 +7,11 @@ from usr.driver.power_manager import PowerManager
 from usr.utils.logger import log_debug, log_info, log_warn, log_error
 
 from driver.gnss_uart import ATGM336H
+
+try:
+    from driver.casic_aid_ini import inject_aid_from_context as _inject_aid_from_context
+except ImportError:
+    _inject_aid_from_context = None
 from service.event_mesh import publish_sync as _event_publish_sync, subscribe as _event_subscribe
 from service.gnss_sbas import GGA_Q_GPS, GGA_Q_UNKNOWN, SbasModule
 
@@ -365,81 +370,59 @@ class GNSS:
         )
         return True
 
-    def _build_time_aid_candidates(self):
+    def _inject_casic_aid_ini(self):
         """
-        构造候选时间辅助指令（不同固件兼容性存在差异，逐条尝试）。
+        向模块发送 CASIC CSIP AID-INI（0x0B 0x01）：注入 RTC 时间与上次有效经纬度（若可用）。
+        依赖 driver.casic_aid_ini；串口需已 wake，且固件开启二进制输入（一般与 NMEA 同口默认开启）。
         """
-        try:
-            if hasattr(utime, "localtime_ex"):
-                t = utime.localtime_ex()
-            else:
-                t = utime.localtime()
-            y, mo, d, hh, mm, ss = (
-                int(t[0]),
-                int(t[1]),
-                int(t[2]),
-                int(t[3]),
-                int(t[4]),
-                int(t[5]),
-            )
-            yy = y % 100
-            return [
-                "PCAS11,{:04d},{:02d},{:02d},{:02d},{:02d},{:02d}".format(
-                    y, mo, d, hh, mm, ss
-                ),
-                "PCAS11,{:02d}{:02d}{:02d}.00,{:02d}{:02d}{:02d}".format(
-                    hh, mm, ss, d, mo, yy
-                ),
-            ]
-        except Exception:
-            return []
-
-    def _build_pos_aid_candidates(self):
-        """
-        从上次有效定位构造候选位置辅助指令。
-        """
+        if _inject_aid_from_context is None:
+            self._log.warn("AID-INI skipped: driver.casic_aid_ini not available")
+            return
+        unix_s = self._rtc_now_ts()
+        rtc_ok = self._is_rtc_time_valid()
         last_fix, age_s = self._load_last_fix()
-        if not isinstance(last_fix, dict):
-            return []
-        try:
-            if age_s is None or int(age_s) < 0 or int(age_s) > 24 * 3600:
-                return []
-        except Exception:
-            return []
-        try:
-            lat = float(last_fix.get("lat"))
-            lng = float(last_fix.get("lng"))
-        except Exception:
-            return []
-        return [
-            "PCAS12,{:.6f},{:.6f},0.0".format(lat, lng),
-            "PCAS12,{:.6f},{:.6f}".format(lat, lng),
-        ]
-
-    def _send_aid_nmea_candidates(self, candidates, tag):
-        if not isinstance(candidates, list) or not candidates:
-            return False
-        for body in candidates:
+        lat = lng = None
+        hdop_v = None
+        if isinstance(last_fix, dict) and isinstance(age_s, int) and age_s >= 0:
             try:
-                self.dev.write(self.dev.nmea(body))
-                self._log.info("AID {} injected: {}".format(tag, body))
-                utime.sleep_ms(100)
-                return True
-            except Exception as e:
-                self._log.warn("AID {} inject failed [{}]: {}".format(tag, body, e))
-        return False
+                lat = float(last_fix.get("lat"))
+                lng = float(last_fix.get("lng"))
+                hdop_v = float(last_fix.get("hdop", 99.9))
+            except Exception:
+                lat = lng = hdop_v = None
+        try:
+            ok = _inject_aid_from_context(
+                self.dev,
+                unix_utc_s=unix_s if rtc_ok else None,
+                lat_deg=lat,
+                lon_deg=lng,
+                alt_m=0.0,
+                has_alt=False,
+                max_fix_age_s=24 * 3600,
+                fix_age_s=age_s,
+                hdop=hdop_v,
+                log=self._log,
+            )
+            if ok:
+                self._log.info(
+                    "AID-INI (CSIP): time={} pos={}".format(
+                        bool(rtc_ok and unix_s is not None),
+                        lat is not None,
+                    )
+                )
+            else:
+                self._log.debug("AID-INI skipped: no valid RTC and no recent last_fix")
+        except Exception as e:
+            self._log.warn("AID-INI failed: {}".format(e))
 
     def _inject_cached_aid(self):
         """
         在启动定位前尝试注入辅助信息：
-        1) 已同步 RTC 时间
-        2) 上次有效定位
-        3) 缓存的 EPO/星历命令（若有）
+        1) CASIC 二进制 AID-INI：RTC + 上次有效定位（ATGM336 / CASIC）
+        2) 缓存的 EPO/星历 NMEA（若有）
         任一失败不影响后续定位流程。
         """
-        if self._is_rtc_time_valid():
-            self._send_aid_nmea_candidates(self._build_time_aid_candidates(), "time")
-        self._send_aid_nmea_candidates(self._build_pos_aid_candidates(), "last_fix")
+        self._inject_casic_aid_ini()
 
         cache = self._read_aid_cache()
         epo_cmd = cache.get("epo_cmd") if isinstance(cache, dict) else None
@@ -1099,7 +1082,7 @@ class GNSS:
                     body = "PCAS10,{}".format(pcas10_rs)
                     self.dev.write(self.dev.nmea(body))
                     self._log.info(
-                        "Sent receiver restart: {} ($PCAS10,{} 0=Hot 1=Warm 2=Cold)".format(
+                        "Sent receiver restart: {} ($PCAS10,{} 0=Hot 1=Warm 2=Cold 3=Factory)".format(
                             desired, pcas10_rs
                         )
                     )
@@ -1110,11 +1093,11 @@ class GNSS:
             try:
                 cfg = self.dev.query_config()
                 if cfg:
-                    self._log.info("Device config (PCAS05): {}".format(cfg))
+                    self._log.info("Module info (PCAS06,0 -> GPTXT): {}".format(cfg))
                 else:
-                    self._log.warn("Device config (PCAS05) not available")
+                    self._log.warn("Module info (PCAS06 query) not available")
             except Exception as e:
-                self._log.warn("PCAS05 query failed: {}".format(e))
+                self._log.warn("PCAS06 query failed: {}".format(e))
 
             try:
                 self._inject_cached_aid()
