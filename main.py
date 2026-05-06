@@ -22,6 +22,7 @@ from app.heartbeat_app import HeartbeatApp
 from service.triple_watchdog import TripleWatchdog, default_mqtt_idle_seconds
 from service.report_queue import report_queue_flush_nonblocking
 from service.boot_guard import boot_guard_on_boot, in_protection_mode
+from service.event_mesh import publish_sync
 from service.ota_lifecycle import (
     apply_boot_auto_sleep_policy,
     init_ota_app_safely,
@@ -40,6 +41,8 @@ except ImportError:
     rollback_service = None
 
 _LOOP_STAGE_WARN_MS = 8000
+# 主循环 sleep 串口诊断：间隔秒或 hint/sleep/车态/模式变化时打印，避免刷屏
+_LOOP_DIAG_INTERVAL_S = 3
 
 
 def _log_slow_stage(stage, start_ms, warn_ms=_LOOP_STAGE_WARN_MS):
@@ -117,6 +120,8 @@ def main():
     log_info("Vehicle tracker ready. Waiting for events...")
 
     last_tick_print = utime.time()
+    _last_loop_diag_ts = 0
+    _last_loop_diag_sig = None
     _last_pos_ts = 0
     _last_bat_ts = 0
     _last_motion_ts = 0
@@ -230,16 +235,77 @@ def main():
             except Exception as _wde:
                 log_warn("[Watchdog] feed_all failed: {}".format(_wde))
 
+
+            # --- 主循环动态睡眠（功耗节拍）---
+            # 1）motion_hint_ms：运动/IMU 侧建议的轮询周期（偏「采样跟上」）。
+            # 2）loop_sleep_ms：由 VehicleRuntimePolicy 按模式/车辆态合并后的最终值（偏「整机省电」）。
+            # 失败时策略优先退回 motion_hint，避免异常路径错误沿用上一次 loop_sleep_ms。
             loop_sleep_ms = 500
+            motion_hint_ms = None
             try:
-                loop_sleep_ms = int(vehicle_motion_app.get_recommended_loop_sleep_ms())
+                mh = vehicle_motion_app.get_recommended_loop_sleep_ms()
+                if mh is not None:
+                    motion_hint_ms = int(mh)
             except Exception:
-                loop_sleep_ms = 500
+                motion_hint_ms = None
+
+            try:
+                loop_sleep_ms = int(
+                    vehicle_policy_service.get_loop_sleep_ms(
+                        motion_hint_ms=motion_hint_ms
+                    )
+                )
+            except Exception:
+                loop_sleep_ms = (
+                    motion_hint_ms if motion_hint_ms is not None and motion_hint_ms >= 50 else 500
+                )
+
+            # 下限：防止过小 sleep 导致调度过密、看门狗/栈压力过大。
             if loop_sleep_ms < 50:
                 loop_sleep_ms = 50
+
+            # 保护模式：拉长周期降低负载
             if protect_mode and loop_sleep_ms < 500:
                 loop_sleep_ms = 500
+
+            # 串口调试：SSCOM 选正确 COM、115200 8N1；量产前删除或改长 _LOOP_DIAG_INTERVAL_S
+            try:
+                vs = publish_sync("VehicleState/Get", None)
+            except Exception:
+                vs = None
+            if not isinstance(vs, str):
+                vs = "?"
+            try:
+                md = publish_sync("System/GetMode", None)
+            except Exception:
+                md = None
+            if not isinstance(md, str):
+                md = "?"
+
+            _hint_sig = motion_hint_ms if motion_hint_ms is not None else -1
+            _sig = "{}|{}|{}|{}|{}".format(
+                _hint_sig, loop_sleep_ms, vs, md, int(bool(protect_mode))
+            )
+            _now_d = utime.time()
+            if (
+                _sig != _last_loop_diag_sig
+                or (_now_d - _last_loop_diag_ts) >= _LOOP_DIAG_INTERVAL_S
+            ):
+                _last_loop_diag_sig = _sig
+                _last_loop_diag_ts = _now_d
+                _hint_show = motion_hint_ms if motion_hint_ms is not None else "off"
+                print(
+                    "[LOOP_DIAG] hint_ms={} sleep_ms={} vehicle_state={} mode={} protect={}".format(
+                        _hint_show,
+                        loop_sleep_ms,
+                        vs,
+                        md,
+                        int(bool(protect_mode)),
+                    )
+                )
+
             utime.sleep_ms(loop_sleep_ms)
+
             _log_slow_stage("main_loop(total-no-sleep)", _loop_start_ms, warn_ms=15000)
 
             if utime.time() - last_tick_print >= 30:

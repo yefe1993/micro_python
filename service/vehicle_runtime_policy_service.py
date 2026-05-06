@@ -1,7 +1,12 @@
 import utime
 
 from service.event_mesh import subscribe, publish_sync
-from service.mode_constants import MODE_FIND_CAR, MODE_NORMAL, MODE_POWER_SAVING
+from service.mode_constants import (
+    MODE_FIND_CAR,
+    MODE_NORMAL,
+    MODE_POWER_SAVING,
+    MODE_REGISTRATION, # ⭐
+)
 from usr.utils.logger import log_info, log_warn
 
 
@@ -26,6 +31,14 @@ class VehicleRuntimePolicyService:
         "parked_retry_interval_s": 60,
         "state_poll_interval_s": 10,
         "force_hot_start_on_driving_entry": True,
+        # 主循环 utime.sleep_ms：由策略统一下发（运动层可通过 motion_hint_ms 请求更快采样）
+        "loop_sleep_min_ms": 50,
+        "loop_sleep_max_ms": 30000,
+        "loop_sleep_registration_ms": 2000,
+        "loop_sleep_parked_ms": 2000,
+        "loop_sleep_stopped_ms": 800,
+        "loop_sleep_driving_ms": 500,
+        "loop_sleep_unknown_ms": 500,
     }
 
     def __init__(self, config=None):
@@ -223,6 +236,73 @@ class VehicleRuntimePolicyService:
 
         # unknown 等状态下回退到 HeartbeatApp 默认模式间隔
         self._clear_hb_interval_override("state={}".format(new_state))
+
+    def _current_vehicle_state_str(self):
+        try:
+            cur = publish_sync("VehicleState/Get", None)
+        except Exception:
+            cur = None
+        if isinstance(cur, str):
+            return cur
+        return self._state if isinstance(self._state, str) else "unknown"
+
+    def get_loop_sleep_ms(self, motion_hint_ms=None):
+        """
+        主循环动态睡眠（功耗调度入口之一）。
+        motion_hint_ms：驾驶态且处于 IMU/特征 boost 窗口时的短周期建议；非 driving 或
+        无 hint 时使用本策略默认 sleep（stopped/parked 不被 hint 压短）。
+        """
+        min_ms = self._safe_int(self.cfg.get("loop_sleep_min_ms", 50), 50)
+        max_ms = self._safe_int(self.cfg.get("loop_sleep_max_ms", 30000), 30000)
+        if max_ms < min_ms:
+            max_ms = min_ms
+
+        try:
+            mode = publish_sync("System/GetMode", None)
+        except Exception:
+            mode = None
+
+        if mode == MODE_REGISTRATION:
+            base = self._safe_int(
+                self.cfg.get("loop_sleep_registration_ms", 2000), 2000
+            )
+            return max(min_ms, min(base, max_ms))
+
+        if mode == MODE_FIND_CAR:
+            base = self._safe_int(self.cfg.get("loop_sleep_driving_ms", 500), 500)
+            if motion_hint_ms is not None:
+                try:
+                    mh = int(motion_hint_ms)
+                    if mh < base:
+                        base = mh
+                except Exception:
+                    pass
+            return max(min_ms, min(base, max_ms))
+
+        vs = self._current_vehicle_state_str()
+        keymap = {
+            "parked": "loop_sleep_parked_ms",
+            "stopped": "loop_sleep_stopped_ms",
+            "driving": "loop_sleep_driving_ms",
+        }
+        ck = keymap.get(vs, "loop_sleep_unknown_ms")
+        defaults = {
+            "loop_sleep_parked_ms": 2000,
+            "loop_sleep_stopped_ms": 800,
+            "loop_sleep_driving_ms": 500,
+            "loop_sleep_unknown_ms": 500,
+        }
+        base = self._safe_int(self.cfg.get(ck, defaults[ck]), defaults[ck])
+
+        if vs == "driving" and motion_hint_ms is not None:
+            try:
+                mh = int(motion_hint_ms)
+                if mh < base:
+                    base = mh
+            except Exception:
+                pass
+
+        return max(min_ms, min(base, max_ms))
 
     def _poll_vehicle_state_if_due(self):
         now = utime.time()

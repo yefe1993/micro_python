@@ -103,20 +103,24 @@ class VehicleMotionApp:
                 return
 
     def get_recommended_loop_sleep_ms(self):
+        """
+        仅在事件 boost 窗口内返回较短周期；否则返回 None，交由 VehicleRuntimePolicy
+        按车辆态使用默认 sleep（避免 stopped/parked 仍被 200ms hint 压扁）。
+        """
         cfg = self._loop_sleep_cfg
-        base_ms = int(cfg.get("base_sleep_ms", 500))
         active_ms = int(cfg.get("active_sleep_ms", 150))
-        if base_ms < 100:
-            base_ms = 100
+        base_ms = int(cfg.get("base_sleep_ms", 500))
         if active_ms < 50:
             active_ms = 50
+        if base_ms < 100:
+            base_ms = 100
         if active_ms > base_ms:
             active_ms = base_ms
 
         now = utime.ticks_ms()
         if self._boost_until_ms is not None and utime.ticks_diff(self._boost_until_ms, now) > 0:
             return active_ms
-        return base_ms
+        return None
 
     def run_cycle(self):
         should_enable_motion, cur_mode = self._should_enable_motion()
