@@ -43,14 +43,14 @@ class ATGM336H(UartDevice):
 
     def sleep(self):
         """
-        让模块进入休眠（GPIO38 拉低）并关闭串口
+        让模块进入休眠（GPIO28 拉低）并关闭串口
         """
         self.power.write(0)
         self.uart.close()
 
     def wake(self):
         """
-        唤醒模块（GPIO38 拉高）并初始化串口
+        唤醒模块（GPIO28 拉高）并初始化串口
         """
         self.power.write(1)
         self.uart.init(115200, 8, 0, 1, 0)
@@ -66,23 +66,25 @@ class ATGM336H(UartDevice):
 
     def query_config(self):
         """
-        查询当前模块配置（通过 $PCAS05）。
-        返回原始响应行（字符串）或 None。
-        注意：此方法需在 wake() 后调用，且会阻塞等待响应。
+        查询模块产品信息（CASIC 协议 V4.2：$PCAS06,info；info=0 查固件版本）。
+        应答为 $GPTXT 语句（如 SW=/MA=/IC=），非 $PCAS06 回显。
+        返回匹配到的 $GPTXT 行或 None。需在 wake() 后调用，会短暂阻塞。
+        说明：$PCAS05 仅用于设置 NMEA 协议类型（须带 ver 参数），不能作为无参查询。
         """
         try:
-            self.write(self.nmea("PCAS05"))
+            self.write(self.nmea("PCAS06,0"))
         except Exception:
             return None
 
         start_t = utime.ticks_ms()
         while utime.ticks_diff(utime.ticks_ms(), start_t) < 500:
             raw = self.read()
-            if raw and "$PCAS05" in raw:
+            if raw and "GPTXT" in raw:
                 try:
                     for line in raw.split("\n"):
-                        if "$PCAS05" in line:
-                            return line.strip()
+                        line = line.strip()
+                        if line.startswith("$") and "GPTXT" in line:
+                            return line
                 except Exception:
                     return raw.strip()
             utime.sleep_ms(50)
