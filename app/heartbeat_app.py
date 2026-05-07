@@ -168,6 +168,16 @@ class HeartbeatApp:
             return
 
         try:
+            vehicle_state = publish_sync("VehicleState/Get", None)
+        except Exception:
+            vehicle_state = None
+        if isinstance(vehicle_state, str) and vehicle_state == "parked":
+            self._pending_pos_running = False
+            self._pending_pos_snapshot = None
+            log_debug("[HB] Parked state: skip positioning for heartbeat.")
+            return
+
+        try:
             self._pending_pos_running = bool(publish_sync("Positioning/GetRunning"))
         except Exception:
             self._pending_pos_running = False
@@ -237,6 +247,12 @@ class HeartbeatApp:
                 last_loc = None
         return self._normalize_location_dict(last_loc) if last_loc else None
 
+    @staticmethod
+    def _should_include_location(vehicle_state):
+        if not isinstance(vehicle_state, str):
+            return True
+        return vehicle_state != "parked"
+
     def _report_once(self, pos_running=False):
         try:
             ts = rtc_unix_ts()
@@ -272,7 +288,8 @@ class HeartbeatApp:
                 if not isinstance(vehicle_state, str) or not vehicle_state:
                     vehicle_state = "unknown"
                 hb["vehicle_state"] = vehicle_state
-                hb["location"] = self._read_location(pos_running)
+                if self._should_include_location(vehicle_state):
+                    hb["location"] = self._read_location(pos_running)
 
             payload = {"d": hb, "t": "hb"}
             payload["ts"] = ts

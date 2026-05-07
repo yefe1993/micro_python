@@ -18,7 +18,7 @@ try:
 except Exception:
     uos = None
 
-from service.event_mesh import subscribe
+from service.event_mesh import subscribe, publish_sync
 from service.cycle_log_service import record_mode_switch
 from service.mode_constants import (
     MODE_REGISTRATION,
@@ -82,16 +82,33 @@ class ModeService:
         except Exception:
             pass
 
+    def _notify_find_car_auto_off(self, restore_mode, reason="timeout"):
+        try:
+            publish_sync(
+                "Mode/FindCarAutoOff",
+                {
+                    "restored_mode": restore_mode,
+                    "reason": reason,
+                    "ts": int(utime.time()),
+                },
+            )
+        except Exception:
+            pass
+
     def _apply_find_car_timeout_if_needed(self):
         if self._mode != MODE_FIND_CAR:
             return
         deadline = int(self._find_car_deadline_ts or 0)
         if deadline <= 0:
-            self._set_mode_internal(self._resolve_find_car_restore_mode())
+            restore_mode = self._resolve_find_car_restore_mode()
+            self._set_mode_internal(restore_mode)
+            self._notify_find_car_auto_off(restore_mode, reason="deadline_invalid")
             return
         now_ts = int(utime.time())
         if now_ts >= deadline:
-            self._set_mode_internal(self._resolve_find_car_restore_mode())
+            restore_mode = self._resolve_find_car_restore_mode()
+            self._set_mode_internal(restore_mode)
+            self._notify_find_car_auto_off(restore_mode, reason="timeout")
 
     def _is_registered(self):
         if uos is None:
