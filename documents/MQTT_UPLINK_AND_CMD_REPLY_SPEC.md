@@ -41,7 +41,9 @@
 - `battery`：电量百分比（可能为 `null`）
 - `mode`：当前模式（如 `normal` / `power_saving` / `find_car` / `Registration Model`）
 - `vehicle_state`：非注册模式时带车辆状态（如 `driving` / `stopped` / `parked`）
-- `location`：非注册模式时带定位对象（可能为 `loc` 或 `cell` 结构）
+- `location`：非注册模式时通常带定位对象（可能为 `loc` 或 `cell` 结构）；当 `vehicle_state=parked` 时不带
+
+说明：进入 `parked` 时仍会触发一次 `loc_once` 定位上报（`t=loc`），但后续 `t=hb` 心跳不再包含 `d.location`。
 
 示例：
 ```json
@@ -341,6 +343,28 @@
 }
 ```
 
+## 3.10 设备事件上报（`t=evt`）
+
+`d` 字段：
+- `device_id`
+- `event`：事件名（例如 `find_car_timeout_off`）
+- `restored_mode`：仅寻车超时自动关闭场景可带，表示恢复到的模式
+- `reason`：事件原因（如 `timeout` / `deadline_invalid`）
+
+示例：
+```json
+{
+  "t": "evt",
+  "d": {
+    "device_id": "866123456789012",
+    "event": "find_car_timeout_off",
+    "restored_mode": "power_saving",
+    "reason": "timeout"
+  },
+  "ts": 1710000490
+}
+```
+
 ---
 
 ## 4. 命令回复（ACK/ERR）统一格式
@@ -453,7 +477,7 @@
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `t` | string | Y | 消息类型：`hb/chg/bat/loc/cell/impact/ver/ota/cycle_log` |
+| `t` | string | Y | 消息类型：`hb/chg/bat/loc/cell/impact/ver/ota/cycle_log/evt` |
 | `d` | object | Y | 业务数据对象 |
 | `ts` | int | Y | Unix 秒时间戳 |
 | `loc_once` | int | N | 仅定位消息可能出现，`0/1` |
@@ -466,7 +490,7 @@
 | `d.battery` | int/null | N | 电量百分比 |
 | `d.mode` | string | Y | 设备当前模式 |
 | `d.vehicle_state` | string | N | 非注册模式一般有值；注册模式不下发该字段 |
-| `d.location` | object/null | N | 非注册模式一般有值；可为 `loc` 或 `cell` 风格 |
+| `d.location` | object/null | N | 非注册模式一般有值；可为 `loc` 或 `cell` 风格；当 `d.vehicle_state=parked` 时该字段不下发 |
 
 ### 6.3 `t=chg`（充电状态）
 
@@ -552,7 +576,16 @@
 | `d.data.device_reboots` | array | Y | 元素 `{ts,total_reboots}` |
 | `d.data.vehicle_events` | array | Y | 轻量车辆事件：`vehicle_state` 含 `old_state/new_state/ts`；`minor_disturbance/harsh_dynamics/impact_collision` 含 `lin_mag_mps2/ts` |
 
-### 6.11 ACK（命令成功/失败回执）
+### 6.11 `t=evt`（设备事件）
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `d.device_id` | string | Y | 设备唯一标识 |
+| `d.event` | string | Y | 事件名称 |
+| `d.restored_mode` | string | N | 恢复后的模式（寻车超时自动关闭时可带） |
+| `d.reason` | string | N | 事件原因（如 `timeout/deadline_invalid`） |
+
+### 6.12 ACK（命令成功/失败回执）
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -571,7 +604,7 @@
 - `mode/find_car_delay`：`extended_s:int`、`expires_in_s:int`
 - `mode/find_car_off`：`restored_mode:string`（恢复到进入寻车前的模式）
 
-### 6.12 ERR（命令错误回执）
+### 6.13 ERR（命令错误回执）
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|

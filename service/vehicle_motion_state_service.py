@@ -8,7 +8,7 @@
 
 import utime
 
-from service.event_mesh import publish_async, publish_sync, subscribe
+from service.event_mesh import publish_sync, subscribe
 from service.motion_feature_fusion_profile import FUSION_FEATURE_CONFIG
 from usr.utils.logger import log_info, log_warn
 from usr.service.cycle_log_service import record_vehicle_event
@@ -17,8 +17,8 @@ _MERGED_DEFAULT = dict(FUSION_FEATURE_CONFIG)
 _MERGED_DEFAULT.update(
     {
         "min_state_hold_ms": 1500,
-        "stop_to_parked_delay_ms": 180000,
-        "parked_enter_delay_ms": 180000,
+        "stop_to_parked_delay_ms": 300000,
+        "parked_enter_delay_ms": 300000,
         "stale_timeout_ms": 0,
     }
 )
@@ -217,8 +217,8 @@ class VehicleMotionStateService:
             "ts_ms": self._vehicle_last_change_ms,
             "motion": self._last_feature_payload,
         }
-        publish_async("VehicleState/Changed", payload)
-        publish_async("Vehicle/StateChanged", payload)
+        publish_sync("VehicleState/Changed", payload)
+        publish_sync("Vehicle/StateChanged", payload)
         if new_state in (self.STATE_DRIVING, self.STATE_STOPPED, self.STATE_PARKED):
             try:
                 record_vehicle_event(
@@ -258,8 +258,9 @@ class VehicleMotionStateService:
             return
         if ns == self.FEAT_STOP:
             if self._vehicle_state == self.STATE_PARKED:
-                if self._set_vehicle_state(self.STATE_STOPPED, "feature_stop"):
-                    self._stopped_since_ms = now_ms
+                # parked -> maybe_moving -> stop should fall back to parked
+                # to avoid unnecessary positioning/power consumption.
+                self._stopped_since_ms = 0
                 return
             if self._vehicle_state in (self.STATE_DRIVING, self.STATE_UNKNOWN):
                 if self._set_vehicle_state(self.STATE_STOPPED, "feature_stop"):

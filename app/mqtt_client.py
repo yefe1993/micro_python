@@ -16,7 +16,7 @@ try:
 except Exception:
     checkNet = None
 from umqtt import MQTTClient
-from service.event_mesh import publish_sync
+from service.event_mesh import publish_sync, subscribe
 from service.device_info import get_device_id
 from service.cycle_log_service import record_mqtt_connect_attempt, record_power_event
 from service.mode_constants import (
@@ -146,6 +146,7 @@ class MQTTClientApp:
         self.client.set_callback(self._on_message)
         
         self.client.error_register_cb(self._on_error)
+        subscribe("Mode/FindCarAutoOff", self._on_find_car_auto_off)
 
     def _extract_os_errno(self, err):
         try:
@@ -913,6 +914,36 @@ class MQTTClientApp:
             self.publish_raw(ujson.dumps({"type": req_type, "cmd": "ack", "val": ack_val}), qos=0)
         except Exception:
             pass
+
+    def _mqtt_publish_event(self, event_name, event_data=None):
+        try:
+            d = {"device_id": self.device_id, "event": event_name}
+            if isinstance(event_data, dict):
+                for k, v in event_data.items():
+                    if k not in d:
+                        d[k] = v
+            payload = {"t": "evt", "d": d, "ts": rtc_unix_ts()}
+            self.publish_raw(ujson.dumps(payload), qos=0)
+        except Exception:
+            pass
+
+    def _on_find_car_auto_off(self, topic, msg):
+        event_data = {}
+        if isinstance(msg, dict):
+            try:
+                rm = msg.get("restored_mode")
+                if isinstance(rm, str) and rm:
+                    event_data["restored_mode"] = rm
+            except Exception:
+                pass
+            try:
+                rs = msg.get("reason")
+                if isinstance(rs, str) and rs:
+                    event_data["reason"] = rs
+            except Exception:
+                pass
+        self._mqtt_publish_event("find_car_timeout_off", event_data)
+        return True
 
     def _mqtt_pass_registration_gate(self, t, cmd):
         """未注册时仅允许 reg/register；否则回 err 并返回 False。"""
