@@ -4,8 +4,13 @@ import utime
 import osTimer
 import _thread
 from pm import WakeUp
-from misc import Power, USB
+from misc import Power
 from usr.utils.logger import log_debug, log_info, log_warn, log_error
+
+
+def _noop_wake_level_cb(level):
+    """出厂沉睡 disarm 时占位，避免在 ISR 路径做业务。"""
+    pass
 
 
 class _LogShim:
@@ -37,31 +42,22 @@ class BatteryManager:
     _log = _LogShim("BatteryManager")
 
     def __init__(self):
-        
-        if USB:
-            try:
-                self.usb = USB()
-                self.usb.setCallback(self._usb_cb)
-            except Exception as e:
-                self._log.error("USB init failed: {}".format(e))
-                self.usb = None
-        else:
-            self._log.warn("USB module not supported")
-            self.usb = None
-
-        
+        # CN3 磁吸座检测脚接 WAKEUP0：吸合/有充电器时为低电平；内部上拉，read 为低表示在充。
+        self.charging_io = None
         try:
-            self.charging = False
-            if self.usb and hasattr(self.usb, "getStatus"):
-                self.charging = bool(self.usb.getStatus())
-                self._log.info("USB charging detect init success")
-            else:
-                self._log.warn("USB.getStatus unavailable, charging defaults to False")
+            obj = WakeUp(WakeUp.WAKEUP0, WakeUp.PULL_PU)
+            self.charging_io = obj
+            self.charging_io.enable()
+            self.charging = not bool(self.charging_io.read())
+            self._log.info("WAKEUP0/CN3 charging detect init success")
         except Exception as e:
-            self._log.error("USB charging init failed: {}".format(e))
+            self._log.error("WAKEUP0 charging init failed: {}".format(e))
+            self.charging_io = None
             self.charging = False
 
-        
+        # 出厂沉睡深睡唤醒：WakeUp 边沿回调里只置位，主线程再清标志/复位
+        self._ship_wake_edge = False
+
         self.bat_value = [0.0, 0, 1]
         
         self._display_pct = None
@@ -195,17 +191,77 @@ class BatteryManager:
 
     def is_charging(self):
         """
-        判断是否正在充电
+        判断是否正在充电（CN3 → WAKEUP0，低电平为充电中）
         """
-        if self.usb and hasattr(self.usb, "getStatus"):
+        if hasattr(self, "charging_io") and self.charging_io:
             try:
-                self.charging = bool(self.usb.getStatus())
+                if hasattr(self.charging_io, "read"):
+                    self.charging = not bool(self.charging_io.read())
+                else:
+                    self.charging = False
             except Exception as e:
                 if not hasattr(self, "_charging_error_logged"):
-                    self._log.error("Read USB status error: {}".format(e))
+                    self._log.error("Read charging IO error: {}".format(e))
                     self._charging_error_logged = True
-
         return self.charging
+
+    def arm_ship_wakeup_listener(self):
+        """
+        出厂沉睡等待阶段：CN3 拉低（level=0）时置 _ship_wake_edge，便于与 pm.autosleep 配合唤醒后主线程处理。
+        回调内不做文件 IO / reset。
+        """
+        self._ship_wake_edge = False
+        if not self.charging_io:
+            return False
+
+        def _cb(level):
+            try:
+                if int(level) == 0:
+                    self._ship_wake_edge = True
+            except Exception:
+                pass
+
+        try:
+            self.charging_io.set_callback(_cb)
+            self.charging_io.enable()
+            return True
+        except Exception as e:
+            self._log.error("arm_ship_wakeup_listener: {}".format(e))
+            return False
+
+    def take_ship_wakeup_edge(self):
+        """主线程取走一次边沿唤醒标志（读后即清）。"""
+        if getattr(self, "_ship_wake_edge", False):
+            self._ship_wake_edge = False
+            return True
+        return False
+
+    def disarm_ship_wakeup_listener(self):
+        """退出出厂沉睡等待：去掉业务回调，保留 enable 供 read() 充电检测。"""
+        self._ship_wake_edge = False
+        if not self.charging_io:
+            return
+        try:
+            if hasattr(self.charging_io, "set_callback"):
+                self.charging_io.set_callback(_noop_wake_level_cb)
+            self.charging_io.enable()
+        except Exception as e:
+            self._log.warn("disarm_ship_wakeup_listener: {}".format(e))
+
+    def pause_periodic_update_for_ship(self):
+        """沉睡等待时停掉 30s 电压轮询，减少从 autosleep 被周期性拉起的次数。"""
+        try:
+            if getattr(self, "timer", None) is not None and hasattr(self.timer, "stop"):
+                self.timer.stop()
+        except Exception:
+            pass
+
+    def resume_periodic_update_after_ship(self):
+        try:
+            if getattr(self, "timer", None) is not None and hasattr(self.timer, "start"):
+                self.timer.start(30000, 1, self._timer_cb)
+        except Exception as e:
+            self._log.warn("resume_periodic_update_after_ship: {}".format(e))
 
     
 
@@ -221,18 +277,3 @@ class BatteryManager:
                 self._log.error("Update error: {}".format(e))
             finally:
                 self.lock.release()
-
-    def _usb_cb(self, status):
-        """
-        USB 插入/拔出回调
-        """
-        try:
-            self.charging = bool(status)
-            self._log.info(
-                "USB status changed: {} ({})".format(
-                    int(bool(status)),
-                    "charging" if self.charging else "not charging",
-                )
-            )
-        except Exception as e:
-            self._log.error("USB callback error: {}".format(e))

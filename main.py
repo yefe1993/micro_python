@@ -14,12 +14,18 @@ from app.positioning_app import PositioningApp
 from app.vehicle_motion_app import VehicleMotionApp
 from service.locator_service import LocatorService
 from service.basic_event_service import BasicEventService
+from service.event_mesh import publish_sync
+from service.ship_mode import is_ship_sleep, clear_ship_sleep
 from usr.utils.logger import log_info, log_debug, log_warn, log_error
 from service.mode_service import ModeService
 from service.gnss_fix_profile_service import GnssFixProfileService
 from service.vehicle_runtime_policy_service import VehicleRuntimePolicyService
 from app.heartbeat_app import HeartbeatApp
-from service.triple_watchdog import TripleWatchdog, default_mqtt_idle_seconds
+from service.triple_watchdog import (
+    TripleWatchdog,
+    default_mqtt_idle_seconds,
+    _safe_reset,
+)
 from service.report_queue import report_queue_flush_nonblocking
 from service.boot_guard import boot_guard_on_boot, in_protection_mode
 from service.ota_lifecycle import (
@@ -76,7 +82,86 @@ def main():
     except Exception as e:
         log_error("Error initializing power: {}".format(e))
 
-    BasicEventService()
+    basic_events = BasicEventService()
+
+    # -------------------------------------------------------------------------
+    # 出厂物流沉睡（读到这里：先看 service/ship_mode.py 顶部中文说明）
+    #
+    # 要点：
+    #   1）产线在 /usr 下创建 ship_mode.py 里的 SHIP_FLAG_PATH 文件 → 本机进入沉睡分支。
+    #   2）必须先跑完 BasicEventService()，才有充电检测（getChargingStatus，见 driver/battery.py WAKEUP0）。
+    #   3）用户将磁吸座 CN3 接到充电器（WAKEUP0 为低）且 is_charging=True → 删标志文件 → _safe_reset()（无 machine.reset 时用 Power.powerRestart），
+    #      下次启动会从头执行 main，后面 ModeService、mqtt_start 等照常跑。
+    #   4）若删文件失败，不反复 reset，而是打日志后继续启动，避免设备锁死在循环里。
+    #   5）等待激活时：pm.autosleep(1) + 停电池 30s 定时器 + WAKEUP0 边沿置位，主线程再清标志/复位；
+    #      实际底电流还受蜂窝/USB 等硬件状态约束，见 ship_mode 文档说明。
+    # -------------------------------------------------------------------------
+    if is_ship_sleep():
+        try:
+            charging = bool(publish_sync("getChargingStatus", None))
+        except Exception:
+            charging = False
+
+        if charging:
+            log_info("[Ship] 已检测到磁吸充电（WAKEUP0），退出出厂沉睡并重置…")
+            if clear_ship_sleep():
+                _safe_reset()
+            else:
+                log_warn("[Ship] 无法删除沉睡标志，改为继续正常启动（避免变砖）")
+        else:
+            log_info(
+                "[Ship] 出厂沉睡：不启动联网/GNSS。请将磁吸座接充电器（CN3/WAKEUP0），激活后将自动重启。"
+            )
+            try:
+                try:
+                    import pm
+
+                    pm.autosleep(1)
+                except Exception:
+                    pass
+                try:
+                    basic_events.battery.pause_periodic_update_for_ship()
+                    if not basic_events.battery.arm_ship_wakeup_listener():
+                        log_warn(
+                            "[Ship] WAKEUP0 边沿监听未启用，仅轮询 getChargingStatus（唤醒仍可用）"
+                        )
+                except Exception as e:
+                    log_warn("[Ship] 低功耗武装失败: {}".format(e))
+                while True:
+                    utime.sleep_ms(500)
+                    try:
+                        chg = bool(publish_sync("getChargingStatus", None))
+                    except Exception:
+                        chg = False
+                    edge = False
+                    try:
+                        edge = basic_events.battery.take_ship_wakeup_edge()
+                    except Exception:
+                        edge = False
+                    if chg or edge:
+                        if not chg:
+                            try:
+                                chg = bool(publish_sync("getChargingStatus", None))
+                            except Exception:
+                                chg = False
+                        if chg:
+                            log_info("[Ship] 检测到充电，退出出厂沉睡并重置…")
+                            if clear_ship_sleep():
+                                _safe_reset()
+                            else:
+                                log_warn(
+                                    "[Ship] 无法删除沉睡标志，改为继续正常启动（避免变砖）"
+                                )
+                            break
+            finally:
+                try:
+                    basic_events.battery.disarm_ship_wakeup_listener()
+                except Exception:
+                    pass
+                try:
+                    basic_events.battery.resume_periodic_update_after_ship()
+                except Exception:
+                    pass
 
     ModeService(default_mode="Registration Model")
 
